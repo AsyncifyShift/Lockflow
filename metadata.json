@@ -1,0 +1,6 @@
+{
+  "name": "LockFlow",
+  "description": "A customizable open-source Android lock screen with depth clock layering, frosted glass cards, adaptive music controls, widgets, and safe-mode protection.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

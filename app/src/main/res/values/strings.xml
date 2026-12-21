@@ -1,0 +1,36 @@
+<resources>
+    <string name="app_name">LockFlow</string>
+    <string name="notification_listener_label">LockFlow Notifications &amp; Media</string>
+    <string name="service_channel_name">LockFlow Guard Service</string>
+    <string name="service_channel_desc">Keeps LockFlow ready when your screen turns off</string>
+    <string name="service_notification_title">LockFlow is active</string>
+    <string name="service_notification_text">Ready to show your custom lock screen</string>
+    <string name="fullscreen_channel_name">LockFlow Display Fallback</string>
+    <string name="fullscreen_channel_desc">Used when background launch requires a full-screen intent</string>
+    <string name="fullscreen_notification_title">LockFlow</string>
+    <string name="fullscreen_notification_text">Tap to view your lock screen</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_done">Done</string>
+    <string name="action_edit">Customize</string>
+    <string name="action_settings">Settings</string>
+    <string name="action_permissions">Setup</string>
+    <string name="action_preview_lock">Preview</string>
+    <string name="action_clear_all">Clear all</string>
+    <string name="swipe_up_to_unlock">Swipe up to unlock</string>
+    <string name="depth_overlap_hint">Move the clock so part of it is behind the subject</string>
+    <string name="depth_no_subject">No clear subject detected — using overlay clock</string>
+    <string name="depth_detecting">Detecting subject…</string>
+    <string name="depth_re_detect">Re-detect subject</string>
+    <string name="depth_show_mask">Show subject mask</string>
+    <string name="safe_mode_banner">Safe mode is active — custom lock screen is paused</string>
+    <string name="cd_flashlight">Toggle flashlight</string>
+    <string name="cd_camera">Open camera</string>
+    <string name="cd_play_pause">Play or pause</string>
+    <string name="cd_previous">Previous track</string>
+    <string name="cd_next">Next track</string>
+    <string name="cd_output">Audio output device</string>
+    <string name="cd_album_art">Album artwork</string>
+    <string name="cd_shuffle">Shuffle</string>
+    <string name="cd_repeat">Repeat</string>
+    <string name="cd_close">Close</string>
+</resources>
