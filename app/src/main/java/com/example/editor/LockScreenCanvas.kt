@@ -1,6 +1,9 @@
 package com.example.editor
 
 import android.app.Activity
+import android.hardware.biometrics.BiometricPrompt
+import android.os.Build
+import android.os.CancellationSignal
 import android.view.HapticFeedbackConstants
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -8,6 +11,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -29,6 +33,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Brush
@@ -36,19 +41,25 @@ import androidx.compose.material.icons.rounded.Calculate
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.DoNotDisturbOn
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Emergency
+import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.FlashlightOff
 import androidx.compose.material.icons.rounded.FlashlightOn
 import androidx.compose.material.icons.rounded.Layers
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.Warning
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -60,19 +71,25 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.clock.ClockRenderer
 import com.example.clock.ClockSnapMath
 import com.example.core.LockFlowUiState
 import com.example.core.LockFlowViewModel
+import com.example.core.model.LockMode
 import com.example.core.model.ShortcutAction
+import com.example.core.security.AppLockSecurity
 import com.example.core.theme.LockFlowTokens
 import com.example.core.ui.FrostedGlassSurface
 import com.example.core.ui.FrostedPillButton
@@ -96,7 +113,8 @@ fun LockScreenCanvas(
     onUnlockSwipe: () -> Unit,
     onOpenSettings: () -> Unit = {},
     onOpenOnboarding: () -> Unit = {},
-    onDoubleTapSleep: () -> Unit = {}
+    onDoubleTapSleep: () -> Unit = {},
+    onEmergencyClick: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val activity = context as? Activity
@@ -109,7 +127,52 @@ fun LockScreenCanvas(
     var snappedCenterLine by remember { mutableStateOf(false) }
     var snappedThirdLine by remember { mutableStateOf<Float?>(null) }
 
+    var showAppGateDialog by remember { mutableStateOf(false) }
+    var pendingGatedAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+
     val page = state.activePage
+    val isReplaceGated = state.settings.lockMode == LockMode.REPLACE &&
+        !state.settings.replacePinHash.isNullOrBlank() &&
+        !state.replaceContentUnlocked &&
+        !state.isEditMode
+
+    fun runWithOptionalReplaceGate(action: () -> Unit) {
+        if (!isReplaceGated) {
+            action()
+        } else if (state.settings.replaceBiometricEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val prompt = BiometricPrompt.Builder(context)
+                .setTitle("Unlock LockFlow content")
+                .setSubtitle("App-level gate only — NOT device security")
+                .setNegativeButton("Use PIN", context.mainExecutor) { _, _ ->
+                    pendingGatedAction = action
+                    showAppGateDialog = true
+                }
+                .build()
+            runCatching {
+                prompt.authenticate(
+                    CancellationSignal(),
+                    context.mainExecutor,
+                    object : BiometricPrompt.AuthenticationCallback() {
+                        override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult?) {
+                            viewModel.markReplaceContentUnlocked()
+                            action()
+                        }
+
+                        override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
+                            pendingGatedAction = action
+                            showAppGateDialog = true
+                        }
+                    }
+                )
+            }.onFailure {
+                pendingGatedAction = action
+                showAppGateDialog = true
+            }
+        } else {
+            pendingGatedAction = action
+            showAppGateDialog = true
+        }
+    }
 
     if (state.showBrushEditor && state.wallpaperBitmap != null) {
         MaskBrushEditor(
@@ -189,6 +252,17 @@ fun LockScreenCanvas(
                 }
             )
     ) {
+        // Zero-flash underlay from pre-rendered minute composite bitmap
+        val pre = state.preRenderedComposite
+        if (state.wallpaperBitmap == null && pre != null && !pre.isRecycled) {
+            Image(
+                bitmap = pre.asImageBitmap(),
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+
         // ─── 3-LAYER DEPTH STACK (Wallpaper → Clock/Widgets → Subject Cutout) ───
         DepthStack(
             page = page,
@@ -331,7 +405,6 @@ fun LockScreenCanvas(
                         )
                     }
 
-                    // Depth tools strip in edit mode
                     if (state.depthState.isSegmenting) {
                         FrostedGlassSurface(
                             shape = RoundedCornerShape(999.dp),
@@ -369,7 +442,6 @@ fun LockScreenCanvas(
                     }
                 }
             } else if (!isRealLockActivity) {
-                // Unobtrusive floating studio controls in MainActivity preview
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -383,7 +455,7 @@ fun LockScreenCanvas(
                         )
                     } else {
                         FrostedPillButton(
-                            text = "LockFlow",
+                            text = state.settings.lockMode.displayName,
                             leadingIcon = Icons.Rounded.Layers,
                             onClick = { viewModel.enterEditMode() },
                             testTag = "studio_edit_trigger"
@@ -420,7 +492,27 @@ fun LockScreenCanvas(
                     }
                 }
             } else {
-                Spacer(modifier = Modifier.height(4.dp))
+                // Real lock activity / overlay top strip: show Emergency pill if enabled
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (state.settings.showEmergencyShortcut && state.settings.lockMode != LockMode.REPLACE) {
+                        FrostedPillButton(
+                            text = "Emergency",
+                            leadingIcon = Icons.Rounded.Emergency,
+                            onClick = {
+                                if (onEmergencyClick != null) {
+                                    onEmergencyClick()
+                                } else {
+                                    ShortcutExecutor.openEmergencyDialer(activity, context)
+                                }
+                            },
+                            testTag = "emergency_call_button"
+                        )
+                    }
+                }
             }
 
             // Middle-to-bottom interactive stack
@@ -429,15 +521,28 @@ fun LockScreenCanvas(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                // Album art hero card (when Album-Art mode active — disables depth automatically!)
-                if (!state.isEditMode && state.isAlbumArtModeActive && !state.notificationsExpanded) {
-                    AlbumArtworkHeroCard(
-                        mediaState = state.nowPlaying,
-                        onClick = { viewModel.openFullMusicPlayer() }
+                if (!state.isEditMode && isReplaceGated) {
+                    FrostedPillButton(
+                        text = "Unlock app content",
+                        leadingIcon = if (state.settings.replaceBiometricEnabled) {
+                            Icons.Rounded.Fingerprint
+                        } else {
+                            Icons.Rounded.Lock
+                        },
+                        onClick = { runWithOptionalReplaceGate { } },
+                        testTag = "replace_gate_unlock_button"
                     )
                 }
 
-                // Stacked Notifications (hidden in edit mode)
+                // Album art hero card (auto-pauses depth while active)
+                if (!state.isEditMode && state.isAlbumArtModeActive && !state.notificationsExpanded) {
+                    AlbumArtworkHeroCard(
+                        mediaState = state.nowPlaying,
+                        onClick = { runWithOptionalReplaceGate { viewModel.openFullMusicPlayer() } }
+                    )
+                }
+
+                // Stacked Notifications
                 if (!state.isEditMode && state.notifications.isNotEmpty()) {
                     NotificationStack(
                         notifications = state.notifications,
@@ -445,34 +550,33 @@ fun LockScreenCanvas(
                         mutedPackages = state.settings.mutedPackages,
                         expanded = state.notificationsExpanded,
                         blurStrength = state.settings.blurStrength,
-                        onToggleExpanded = { viewModel.toggleNotificationsExpanded() },
+                        onToggleExpanded = { runWithOptionalReplaceGate { viewModel.toggleNotificationsExpanded() } },
                         onOpenNotification = { notif ->
-                            val intent = notif.contentIntent
-                            if (intent != null) {
-                                runCatching { intent.send() }
+                            runWithOptionalReplaceGate {
+                                notif.contentIntent?.let { runCatching { it.send() } }
+                                onUnlockSwipe()
                             }
-                            onUnlockSwipe()
                         },
                         onDismissNotification = { viewModel.dismissNotification(it) },
                         onClearAll = { viewModel.clearAllNotifications() }
                     )
                 }
 
-                // Music Card (shown when playing/paused OR previewed in album-art page)
+                // Music Card
                 if (!state.isEditMode && (state.nowPlaying.isActive || page.preferAlbumArtMode)) {
                     CompactMusicCard(
                         mediaState = state.nowPlaying,
                         blurStrength = state.settings.blurStrength,
-                        onTogglePlayPause = { viewModel.togglePlayPause() },
-                        onPrevious = { viewModel.skipPrevious() },
-                        onNext = { viewModel.skipNext() },
-                        onSeek = { viewModel.seekTo(it) },
-                        onOutputClick = { viewModel.openOutputSwitcher() },
-                        onOpenFullPlayer = { viewModel.openFullMusicPlayer() }
+                        onTogglePlayPause = { runWithOptionalReplaceGate { viewModel.togglePlayPause() } },
+                        onPrevious = { runWithOptionalReplaceGate { viewModel.skipPrevious() } },
+                        onNext = { runWithOptionalReplaceGate { viewModel.skipNext() } },
+                        onSeek = { frac -> runWithOptionalReplaceGate { viewModel.seekTo(frac) } },
+                        onOutputClick = { runWithOptionalReplaceGate { viewModel.openOutputSwitcher() } },
+                        onOpenFullPlayer = { runWithOptionalReplaceGate { viewModel.openFullMusicPlayer() } }
                     )
                 }
 
-                // Edit Mode Quick Depth Toolbar + Style Name + Page Dots
+                // Edit Mode Depth Toolbar + Page Dots
                 if (state.isEditMode) {
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -524,7 +628,7 @@ fun LockScreenCanvas(
                     }
                 }
 
-                // Bottom Corner Shortcuts + Center Notification Pill
+                // Bottom Corner Shortcuts + Center Notification Pill / Unlock Hint
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -538,13 +642,20 @@ fun LockScreenCanvas(
                             contentDescription = page.leftShortcut.displayName,
                             active = page.leftShortcut == ShortcutAction.FLASHLIGHT && state.torchOn,
                             onClick = {
-                                ShortcutExecutor.executeAction(
-                                    activity = activity,
-                                    context = context,
-                                    action = page.leftShortcut,
-                                    torchOn = state.torchOn,
-                                    onTorchChanged = { viewModel.setTorchState(it) }
-                                )
+                                val exec = {
+                                    ShortcutExecutor.executeAction(
+                                        activity = activity,
+                                        context = context,
+                                        action = page.leftShortcut,
+                                        torchOn = state.torchOn,
+                                        onTorchChanged = { viewModel.setTorchState(it) }
+                                    )
+                                }
+                                if (page.leftShortcut == ShortcutAction.CAMERA) {
+                                    runWithOptionalReplaceGate(exec)
+                                } else {
+                                    exec()
+                                }
                             },
                             testTag = "shortcut_left"
                         )
@@ -556,7 +667,7 @@ fun LockScreenCanvas(
                         NotificationCountPill(
                             count = state.notifications.size,
                             expanded = state.notificationsExpanded,
-                            onClick = { viewModel.toggleNotificationsExpanded() }
+                            onClick = { runWithOptionalReplaceGate { viewModel.toggleNotificationsExpanded() } }
                         )
                     } else if (!state.isEditMode) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -569,7 +680,7 @@ fun LockScreenCanvas(
                             )
                             Spacer(modifier = Modifier.height(6.dp))
                             Text(
-                                text = "Long-press to customize",
+                                text = if (isRealLockActivity) "Swipe up to unlock" else "Long-press to customize",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = Color.White.copy(alpha = 0.65f)
                             )
@@ -582,13 +693,20 @@ fun LockScreenCanvas(
                             contentDescription = page.rightShortcut.displayName,
                             active = page.rightShortcut == ShortcutAction.FLASHLIGHT && state.torchOn,
                             onClick = {
-                                ShortcutExecutor.executeAction(
-                                    activity = activity,
-                                    context = context,
-                                    action = page.rightShortcut,
-                                    torchOn = state.torchOn,
-                                    onTorchChanged = { viewModel.setTorchState(it) }
-                                )
+                                val exec = {
+                                    ShortcutExecutor.executeAction(
+                                        activity = activity,
+                                        context = context,
+                                        action = page.rightShortcut,
+                                        torchOn = state.torchOn,
+                                        onTorchChanged = { viewModel.setTorchState(it) }
+                                    )
+                                }
+                                if (page.rightShortcut == ShortcutAction.CAMERA) {
+                                    runWithOptionalReplaceGate(exec)
+                                } else {
+                                    exec()
+                                }
                             },
                             testTag = "shortcut_right"
                         )
@@ -624,6 +742,64 @@ fun LockScreenCanvas(
                 viewModel = viewModel,
                 initialTab = customizeInitialTab,
                 onDismiss = { showCustomizeSheet = false }
+            )
+        }
+
+        // Optional Replace Mode App-Level PIN Gate Dialog
+        if (showAppGateDialog) {
+            var pinInput by remember { mutableStateOf("") }
+            val lockedOut = AppLockSecurity.isLockedOut(state.settings.replaceLockoutUntilMs)
+            val waitSec = AppLockSecurity.remainingLockoutSeconds(state.settings.replaceLockoutUntilMs)
+
+            AlertDialog(
+                onDismissRequest = { showAppGateDialog = false },
+                containerColor = LockFlowTokens.DeepNight,
+                title = { Text("Enter App-Level PIN", color = Color.White) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            "Gates only LockFlow's own content (notifications, music, camera). This is NOT device security.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = LockFlowTokens.WarmAmber
+                        )
+                        if (lockedOut) {
+                            Text(
+                                "Too many attempts. Try again in ${waitSec}s.",
+                                color = LockFlowTokens.CoralWarn,
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                        }
+                        OutlinedTextField(
+                            value = pinInput,
+                            onValueChange = { if (it.length <= 12) pinInput = it.filter(Char::isDigit) },
+                            label = { Text("PIN") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                            singleLine = true,
+                            enabled = !lockedOut
+                        )
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            if (viewModel.verifyReplaceAppPin(pinInput)) {
+                                showAppGateDialog = false
+                                pendingGatedAction?.invoke()
+                                pendingGatedAction = null
+                            }
+                            pinInput = ""
+                        },
+                        enabled = !lockedOut && pinInput.length >= 4
+                    ) {
+                        Text("Unlock")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showAppGateDialog = false }) {
+                        Text("Cancel")
+                    }
+                }
             )
         }
     }

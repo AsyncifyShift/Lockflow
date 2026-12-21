@@ -106,6 +106,8 @@ class MainActivity : ComponentActivity() {
                             BackHandler { destination = StudioDestination.LOCK_CANVAS }
                             AnimatedVisibility(visible = true, enter = fadeIn(), exit = fadeOut()) {
                                 OnboardingScreen(
+                                    state = state,
+                                    viewModel = viewModel,
                                     onBack = { destination = StudioDestination.LOCK_CANVAS },
                                     onFinish = {
                                         viewModel.completeOnboarding()

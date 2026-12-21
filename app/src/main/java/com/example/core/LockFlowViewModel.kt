@@ -12,12 +12,15 @@ import androidx.lifecycle.viewModelScope
 import com.example.core.model.ClockConfig
 import com.example.core.model.DepthConfig
 import com.example.core.model.LockFlowSettings
+import com.example.core.model.LockMode
 import com.example.core.model.LockScreenPage
 import com.example.core.model.ShortcutAction
 import com.example.core.model.WallpaperConfig
 import com.example.core.model.WallpaperSourceType
 import com.example.core.model.WidgetItemConfig
 import com.example.core.model.defaultPages
+import com.example.core.perf.WakeLatencySample
+import com.example.core.security.AppLockSecurity
 import com.example.music.NowPlayingState
 import com.example.notifications.LiveLockNotification
 import com.example.notifications.LockNotificationListenerService
@@ -61,6 +64,8 @@ data class LockFlowUiState(
     val widgetSnapshot: WidgetLiveSnapshot = WidgetLiveSnapshot(),
     val nowPlaying: NowPlayingState = NowPlayingState(),
     val notifications: List<LiveLockNotification> = emptyList(),
+    val preRenderedComposite: Bitmap? = null,
+    val replaceContentUnlocked: Boolean = false,
     val toastMessage: String? = null
 ) {
     val activePage: LockScreenPage
@@ -89,6 +94,10 @@ class LockFlowViewModel(
 
     val parallaxTilt: StateFlow<Offset> = container.parallaxSensorController.tiltOffset
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(4000), Offset.Zero)
+
+    val lastScreenOffToReadyMs: StateFlow<Long> = container.perfMetrics.lastScreenOffToReadyMs
+    val lastScreenOnToFrameMs: StateFlow<Long> = container.perfMetrics.lastScreenOnToFrameMs
+    val latencySamples: StateFlow<List<WakeLatencySample>> = container.perfMetrics.samples
 
     private var savedPagesBackup: List<LockScreenPage> = emptyList()
     private var loadedWallpaperKey: String? = null
@@ -133,6 +142,7 @@ class LockFlowViewModel(
             while (true) {
                 val now = System.currentTimeMillis()
                 _uiState.value = _uiState.value.copy(currentTimeMillis = now)
+                preRenderCurrentComposite()
                 val showSeconds = _uiState.value.activePage.clock.showSeconds
                 val waitMs = if (showSeconds) {
                     1000L - (now % 1000L)
@@ -309,12 +319,20 @@ class LockFlowViewModel(
         loadedWallpaperKey = key
 
         viewModelScope.launch {
-            val bitmap = WallpaperResources.decodeWallpaperBitmap(
-                context = getApplication(),
-                config = page.wallpaper,
-                maxDimension = 2048,
-                preferredConfig = Bitmap.Config.RGB_565
-            )
+            val cachedWp = container.compositeCache.getBitmap(key)
+            val bitmap = if (cachedWp != null && !forceReload && !forceResegment) {
+                cachedWp
+            } else {
+                WallpaperResources.decodeWallpaperBitmap(
+                    context = getApplication(),
+                    config = page.wallpaper,
+                    maxDimension = 2048,
+                    preferredConfig = Bitmap.Config.RGB_565
+                )?.also { decoded ->
+                    container.compositeCache.putBitmap(key, decoded)
+                    container.compositeCache.saveSplashJpeg(decoded)
+                }
+            }
             val palette = if (bitmap != null) WallpaperResources.extractPalette(bitmap) else null
 
             _uiState.value = _uiState.value.copy(
@@ -351,8 +369,117 @@ class LockFlowViewModel(
                         } else null
                     )
                 )
+                preRenderCurrentComposite()
             }
         }
+    }
+
+    fun preRenderCurrentComposite() {
+        val state = _uiState.value
+        val dm = getApplication<Application>().resources.displayMetrics
+        viewModelScope.launch {
+            val rendered = container.compositeCache.preRenderComposite(
+                page = state.activePage,
+                wallpaper = state.wallpaperBitmap,
+                cutout = state.depthState.cutoutBitmap,
+                widthPx = dm.widthPixels.coerceAtLeast(720),
+                heightPx = dm.heightPixels.coerceAtLeast(1280),
+                timeMillis = state.currentTimeMillis,
+                reduceEffects = state.settings.reduceEffects
+            )
+            if (rendered != null) {
+                _uiState.value = _uiState.value.copy(preRenderedComposite = rendered)
+            }
+        }
+    }
+
+    fun setLockMode(mode: LockMode, replaceConfirmed: Boolean = false) {
+        viewModelScope.launch {
+            container.preferences.updateSettings {
+                it.copy(
+                    lockMode = mode,
+                    replaceModeConfirmed = if (mode == LockMode.REPLACE) replaceConfirmed else it.replaceModeConfirmed
+                )
+            }
+            showToast("Mode switched to ${mode.displayName}")
+        }
+    }
+
+    fun setReplaceAppPin(pin: String) {
+        if (pin.length !in 4..12) {
+            showToast("PIN must be 4 to 12 digits")
+            return
+        }
+        viewModelScope.launch {
+            val record = AppLockSecurity.hashPin(pin)
+            container.preferences.updateSettings {
+                it.copy(
+                    replacePinHash = record.hashBase64,
+                    replacePinSalt = record.saltBase64,
+                    replaceFailedAttempts = 0,
+                    replaceLockoutUntilMs = 0L
+                )
+            }
+            showToast("App-level PIN saved (NOT device security)")
+        }
+    }
+
+    fun clearReplaceAppPin() {
+        viewModelScope.launch {
+            container.preferences.updateSettings {
+                it.copy(
+                    replacePinHash = null,
+                    replacePinSalt = null,
+                    replaceBiometricEnabled = false,
+                    replaceFailedAttempts = 0,
+                    replaceLockoutUntilMs = 0L
+                )
+            }
+            _uiState.value = _uiState.value.copy(replaceContentUnlocked = true)
+            showToast("App-level PIN cleared")
+        }
+    }
+
+    fun verifyReplaceAppPin(pin: String): Boolean {
+        val s = _uiState.value.settings
+        val now = System.currentTimeMillis()
+        if (AppLockSecurity.isLockedOut(s.replaceLockoutUntilMs, now)) {
+            val secs = AppLockSecurity.remainingLockoutSeconds(s.replaceLockoutUntilMs, now)
+            showToast("Locked out — try again in ${secs}s")
+            return false
+        }
+        val ok = AppLockSecurity.verifyPin(pin, s.replacePinHash, s.replacePinSalt)
+        if (ok) {
+            _uiState.value = _uiState.value.copy(replaceContentUnlocked = true)
+            viewModelScope.launch {
+                container.preferences.updateSettings {
+                    it.copy(replaceFailedAttempts = 0, replaceLockoutUntilMs = 0L)
+                }
+            }
+        } else {
+            val attempts = s.replaceFailedAttempts + 1
+            val delayMs = AppLockSecurity.lockoutDelayMillis(attempts)
+            val until = if (delayMs > 0L) now + delayMs else 0L
+            viewModelScope.launch {
+                container.preferences.updateSettings {
+                    it.copy(replaceFailedAttempts = attempts, replaceLockoutUntilMs = until)
+                }
+            }
+            if (delayMs > 0L) {
+                showToast("Wrong PIN — paused ${delayMs / 1000}s")
+            } else {
+                showToast("Incorrect PIN")
+            }
+        }
+        return ok
+    }
+
+    fun markReplaceContentUnlocked() {
+        _uiState.value = _uiState.value.copy(replaceContentUnlocked = true)
+    }
+
+    fun lockReplaceContent() {
+        _uiState.value = _uiState.value.copy(replaceContentUnlocked = false)
     }
 
     fun redetectSubject() {

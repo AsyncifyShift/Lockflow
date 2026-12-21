@@ -16,14 +16,19 @@ import androidx.core.app.NotificationCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.core.LockFlowApplication
+import com.example.core.model.LockMode
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 /**
- * Foreground service keeping LockFlow ready when the screen turns off.
- * Registers SCREEN_OFF and SCREEN_ON dynamically (required on Android 8+),
- * launches LockScreenActivity with SYSTEM_ALERT_WINDOW, and falls back to
- * USE_FULL_SCREEN_INTENT notification when needed.
+ * Foreground service keeping LockFlow warm and ready BEFORE the screen turns on.
+ *
+ * Registers dynamically for:
+ *  - ACTION_SCREEN_OFF: immediately prepares & shows persistent overlay (or fallback activity) while screen is dark.
+ *  - ACTION_SCREEN_ON: starts first-frame Choreographer measurement and fades overlay over keyguard if needed.
+ *  - ACTION_USER_PRESENT: hides the overlay cleanly once the user unlocks the device.
+ *  - ACTION_TIME_TICK: refreshes the pre-rendered minute composite bitmap.
+ *  - ACTION_CONFIGURATION_CHANGED: invalidates/refreshes composite on orientation or display changes.
  */
 class LockScreenService : Service() {
 
@@ -47,6 +52,7 @@ class LockScreenService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            LockAccessibilityService.instance?.hideOverlay(immediate = true)
             stopSelf()
             return START_NOT_STICKY
         }
@@ -55,11 +61,13 @@ class LockScreenService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        LockAccessibilityService.instance?.hideOverlay(immediate = true)
         screenReceiver?.let {
             runCatching { unregisterReceiver(it) }
         }
         screenReceiver = null
-        LockFlowApplication.from(this).mediaSessionController.release()
+        val container = LockFlowApplication.from(this)
+        container.mediaSessionController.release()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -67,15 +75,40 @@ class LockScreenService : Service() {
     private fun registerScreenReceiver() {
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
+                val container = LockFlowApplication.from(this@LockScreenService)
                 when (intent?.action) {
-                    Intent.ACTION_SCREEN_OFF, Intent.ACTION_SCREEN_ON -> {
-                        val container = LockFlowApplication.from(this@LockScreenService)
+                    Intent.ACTION_SCREEN_OFF -> {
+                        container.perfMetrics.markScreenOffStart()
                         container.appScope.launch {
                             val settings = container.preferences.settingsFlow.first()
                             if (settings.enabled && !settings.safeMode) {
-                                launchLockScreen()
+                                handleScreenOffCover(settings.lockMode)
                             }
                         }
+                    }
+
+                    Intent.ACTION_SCREEN_ON -> {
+                        container.perfMetrics.markScreenOnStart()
+                        container.appScope.launch {
+                            val settings = container.preferences.settingsFlow.first()
+                            if (settings.enabled && !settings.safeMode) {
+                                val a11y = LockAccessibilityService.instance
+                                if (a11y != null) {
+                                    a11y.fadeOverKeyguardOnWake()
+                                } else {
+                                    launchFallbackActivity()
+                                }
+                            }
+                        }
+                    }
+
+                    Intent.ACTION_USER_PRESENT -> {
+                        LockAccessibilityService.instance?.hideOverlay(immediate = true)
+                    }
+
+                    Intent.ACTION_TIME_TICK,
+                    Intent.ACTION_CONFIGURATION_CHANGED -> {
+                        LockAccessibilityService.instance?.refreshClockComposite()
                     }
                 }
             }
@@ -83,12 +116,33 @@ class LockScreenService : Service() {
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+            addAction(Intent.ACTION_TIME_TICK)
+            addAction(Intent.ACTION_CONFIGURATION_CHANGED)
         }
         registerReceiver(receiver, filter)
         screenReceiver = receiver
     }
 
-    private fun launchLockScreen() {
+    private fun handleScreenOffCover(mode: LockMode) {
+        val a11y = LockAccessibilityService.instance
+        val canOverlay = Settings.canDrawOverlays(this)
+
+        // Safety revocation check: if BOTH accessibility overlay and overlay permission were revoked,
+        // stop covering and alert the user immediately so they fall back cleanly to the system lock.
+        if (a11y == null && !canOverlay) {
+            postPermissionRevokedNotification()
+            return
+        }
+
+        if (a11y != null) {
+            a11y.showOverlayOnScreenOff()
+        } else {
+            launchFallbackActivity()
+        }
+    }
+
+    private fun launchFallbackActivity() {
         val lockIntent = Intent(this, LockScreenActivity::class.java).apply {
             addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -127,6 +181,26 @@ class LockScreenService : Service() {
         nm.notify(FULLSCREEN_NOTIFICATION_ID, n)
     }
 
+    private fun postPermissionRevokedNotification() {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        val pi = PendingIntent.getActivity(
+            this,
+            902,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val n = NotificationCompat.Builder(this, REVOKED_CHANNEL_ID)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle(getString(R.string.revoked_notification_title))
+            .setContentText(getString(R.string.revoked_notification_text))
+            .setStyle(NotificationCompat.BigTextStyle().bigText(getString(R.string.revoked_notification_text)))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setContentIntent(pi)
+            .setAutoCancel(true)
+            .build()
+        nm.notify(REVOKED_NOTIFICATION_ID, n)
+    }
+
     private fun createChannels() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
@@ -147,6 +221,15 @@ class LockScreenService : Service() {
                     NotificationManager.IMPORTANCE_HIGH
                 ).apply {
                     description = getString(R.string.fullscreen_channel_desc)
+                }
+            )
+            nm.createNotificationChannel(
+                NotificationChannel(
+                    REVOKED_CHANNEL_ID,
+                    getString(R.string.revoked_channel_name),
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = getString(R.string.revoked_channel_desc)
                 }
             )
         }
@@ -171,8 +254,10 @@ class LockScreenService : Service() {
     companion object {
         const val SERVICE_CHANNEL_ID = "lockflow_service_channel"
         const val FULLSCREEN_CHANNEL_ID = "lockflow_fullscreen_channel"
+        const val REVOKED_CHANNEL_ID = "lockflow_revoked_channel"
         const val NOTIFICATION_ID = 4101
         const val FULLSCREEN_NOTIFICATION_ID = 4102
+        const val REVOKED_NOTIFICATION_ID = 4103
         const val ACTION_STOP = "com.example.lockflow.ACTION_STOP"
 
         fun start(context: Context) {

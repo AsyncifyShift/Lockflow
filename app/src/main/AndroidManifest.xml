@@ -2,7 +2,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- Background activity launch & lock screen presentation -->
+    <!-- Background activity launch, lock overlay & instant wake presentation -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -12,6 +12,9 @@
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.VIBRATE" />
+
+    <!-- Optional app-level biometric prompt for Replace Mode content gating -->
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
 
     <!-- Weather widget (Open-Meteo, no API key) -->
     <uses-permission android:name="android.permission.INTERNET" />
@@ -31,6 +34,9 @@
             <action android:name="android.media.action.STILL_IMAGE_CAMERA" />
         </intent>
         <intent>
+            <action android:name="android.intent.action.DIAL" />
+        </intent>
+        <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
         </intent>
@@ -41,6 +47,7 @@
         android:allowBackup="true"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"
+        android:hardwareAccelerated="true"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"
@@ -65,7 +72,7 @@
             </intent-filter>
         </activity>
 
-        <!-- Custom Lock Screen Activity shown over the system keyguard -->
+        <!-- Zero-flash Fallback Lock Screen Activity shown over the system keyguard -->
         <activity
             android:name=".service.LockScreenActivity"
             android:exported="false"
@@ -75,18 +82,34 @@
             android:showWhenLocked="true"
             android:turnScreenOn="true"
             android:inheritShowWhenLocked="true"
+            android:hardwareAccelerated="true"
+            android:noHistory="true"
             android:taskAffinity=""
             android:theme="@style/Theme.LockFlow.LockScreen"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden" />
 
-        <!-- Foreground service listening for SCREEN_OFF / SCREEN_ON -->
+        <!-- Persistent zero-launch Accessibility overlay service (fastest cover path) -->
+        <service
+            android:name=".service.LockAccessibilityService"
+            android:exported="true"
+            android:label="@string/accessibility_service_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/lockflow_accessibility_config" />
+        </service>
+
+        <!-- Foreground service listening dynamically for SCREEN_OFF / SCREEN_ON / USER_PRESENT / TIME_TICK -->
         <service
             android:name=".service.LockScreenService"
             android:exported="false"
             android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Listens for screen off and screen on events to display the user-configured LockFlow lock screen overlay." />
+                android:value="Listens for screen off, screen on, unlock, and minute tick events to keep LockFlow pre-warmed and show it instantly." />
         </service>
 
         <!-- Notification Listener for stacked notifications and active MediaSession detection -->

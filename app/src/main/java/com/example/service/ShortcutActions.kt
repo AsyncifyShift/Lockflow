@@ -54,6 +54,22 @@ object ShortcutExecutor {
         }
     }
 
+    /**
+     * Opens the system emergency dialer using ACTION_DIAL (no CALL_PHONE permission required).
+     */
+    fun openEmergencyDialer(activity: Activity?, context: Context) {
+        val emergencyIntent = Intent("com.android.phone.EmergencyDialer.DIAL").apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS)
+        }
+        val launched = runCatching { context.startActivity(emergencyIntent) }.isSuccess
+        if (!launched) {
+            val dialIntent = Intent(Intent.ACTION_DIAL).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            runCatching { context.startActivity(dialIntent) }
+        }
+    }
+
     fun launchAfterDismiss(activity: Activity?, context: Context, intent: Intent) {
         val launch = {
             runCatching {

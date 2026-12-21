@@ -141,11 +141,35 @@ data class LockScreenPage(
     val preferAlbumArtMode: Boolean = false
 )
 
+enum class LockMode(val displayName: String, val summary: String) {
+    FAST_COVER(
+        "Fast Cover",
+        "Default & secure. Keeps system PIN/biometrics; LockFlow covers the keyguard instantly."
+    ),
+    REPLACE(
+        "Replace Mode",
+        "Opt-in cosmetic lock. Set system lock to None/Swipe so LockFlow is the only screen."
+    ),
+    ADVANCED(
+        "Advanced (Experimental)",
+        "Optional Shizuku helper & separate rooted LSPosed module to suppress SystemUI keyguard."
+    )
+}
+
 @JsonClass(generateAdapter = true)
 data class LockFlowSettings(
     val enabled: Boolean = false,
     val safeMode: Boolean = false,
     val onboardingCompleted: Boolean = false,
+    val lockMode: LockMode = LockMode.FAST_COVER,
+    val replaceModeConfirmed: Boolean = false,
+    val replacePinHash: String? = null,
+    val replacePinSalt: String? = null,
+    val replaceBiometricEnabled: Boolean = false,
+    val replaceFailedAttempts: Int = 0,
+    val replaceLockoutUntilMs: Long = 0L,
+    val showEmergencyShortcut: Boolean = true,
+    val debugMetricsVisible: Boolean = false,
     val privacy: NotificationPrivacy = NotificationPrivacy.SHOW_ALL,
     val blurStrength: Float = 0.72f,
     val animationIntensity: Float = 0.85f,
