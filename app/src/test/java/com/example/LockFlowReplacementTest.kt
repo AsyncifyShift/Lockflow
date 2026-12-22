@@ -103,4 +103,78 @@ class LockFlowReplacementTest {
         assertTrue(parsed.replaceModeConfirmed)
         assertTrue(parsed.debugMetricsVisible)
     }
+
+    @Test
+    fun `composite cache pre-renders blurred passcode backdrop off main thread`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val cache = LockCompositeCache(context)
+        val wallpaper = Bitmap.createBitmap(180, 320, Bitmap.Config.RGB_565).apply {
+            eraseColor(Color.rgb(40, 110, 190))
+        }
+        val blurred = cache.preRenderBlurredBackdrop("wp_blur_key", wallpaper, radius = 8)
+        assertNotNull(blurred)
+        assertEquals(blurred, cache.latestBlurredBackdrop)
+    }
+
+    @Test
+    fun `perf metrics tracks swipe handoff time and dropped frames`() {
+        val metrics = LockPerfMetrics()
+        metrics.markSwipeStart()
+        metrics.recordSwipeFrame(System.nanoTime() + 40_000_000L) // simulated slow 40ms frame
+        metrics.markKeyguardHandoffComplete("activity")
+        assertEquals(1, metrics.swipeSamples.value.size)
+        assertTrue(metrics.lastSwipeDroppedFrames.value >= 1)
+    }
+
+    @Test
+    fun `clock config width height opacity and 3-stop gradient round-trip via Moshi`() {
+        val moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
+        val adapter = moshi.adapter(com.example.core.model.ClockConfig::class.java)
+        val config = com.example.core.model.ClockConfig(
+            widthScale = 1.25f,
+            heightScale = 0.85f,
+            lockAspectRatio = false,
+            opacity = 0.72f,
+            useThreeStopGradient = true,
+            gradientAngleDeg = 135f,
+            gradientMidArgb = 0xFFFFB3C1,
+            recentColors = listOf(0xF0F5F9FF, 0xFF8EC5FF)
+        )
+        val parsed = adapter.fromJson(adapter.toJson(config))
+        assertNotNull(parsed)
+        assertEquals(1.25f, parsed!!.widthScale, 0.001f)
+        assertEquals(0.85f, parsed.heightScale, 0.001f)
+        assertFalse(parsed.lockAspectRatio)
+        assertEquals(0.72f, parsed.opacity, 0.001f)
+        assertTrue(parsed.useThreeStopGradient)
+        assertEquals(135f, parsed.gradientAngleDeg, 0.001f)
+        assertEquals(2, parsed.recentColors.size)
+    }
+
+    @Test
+    fun `auto clock color enforces minimum readability contrast`() {
+        val bgDark = 0.10f
+        val readableOnDark = com.example.wallpaper.WallpaperResources.pickReadableClockColor(
+            candidate = androidx.compose.ui.graphics.Color(0xFF121826),
+            backgroundLuminance = bgDark
+        )
+        assertTrue(
+            com.example.wallpaper.WallpaperResources.contrastRatio(
+                com.example.wallpaper.WallpaperResources.relativeLuminance(readableOnDark),
+                bgDark
+            ) >= 3.2f
+        )
+
+        val bgLight = 0.88f
+        val readableOnLight = com.example.wallpaper.WallpaperResources.pickReadableClockColor(
+            candidate = androidx.compose.ui.graphics.Color(0xFFF5F8FF),
+            backgroundLuminance = bgLight
+        )
+        assertTrue(
+            com.example.wallpaper.WallpaperResources.contrastRatio(
+                com.example.wallpaper.WallpaperResources.relativeLuminance(readableOnLight),
+                bgLight
+            ) >= 3.2f
+        )
+    }
 }

@@ -19,6 +19,7 @@ import com.example.core.model.WallpaperConfig
 import com.example.core.model.WallpaperSourceType
 import com.example.core.model.WidgetItemConfig
 import com.example.core.model.defaultPages
+import com.example.core.perf.SwipeHandoffSample
 import com.example.core.perf.WakeLatencySample
 import com.example.core.security.AppLockSecurity
 import com.example.music.NowPlayingState
@@ -55,10 +56,15 @@ data class LockFlowUiState(
     val isEditMode: Boolean = false,
     val showBrushEditor: Boolean = false,
     val showFullMusicPlayer: Boolean = false,
+    val musicExpanded: Boolean = false,
+    val musicInteractionToken: Long = 0L,
+    val showCosmeticPasscode: Boolean = false,
+    val isHandingOffToKeyguard: Boolean = false,
     val notificationsExpanded: Boolean = false,
     val torchOn: Boolean = false,
     val currentTimeMillis: Long = System.currentTimeMillis(),
     val wallpaperBitmap: Bitmap? = null,
+    val blurredBackdrop: Bitmap? = null,
     val palette: WallpaperPaletteResult? = null,
     val depthState: DepthRuntimeState = DepthRuntimeState(),
     val widgetSnapshot: WidgetLiveSnapshot = WidgetLiveSnapshot(),
@@ -97,7 +103,10 @@ class LockFlowViewModel(
 
     val lastScreenOffToReadyMs: StateFlow<Long> = container.perfMetrics.lastScreenOffToReadyMs
     val lastScreenOnToFrameMs: StateFlow<Long> = container.perfMetrics.lastScreenOnToFrameMs
+    val lastSwipeHandoffMs: StateFlow<Long> = container.perfMetrics.lastSwipeHandoffMs
+    val lastSwipeDroppedFrames: StateFlow<Int> = container.perfMetrics.lastSwipeDroppedFrames
     val latencySamples: StateFlow<List<WakeLatencySample>> = container.perfMetrics.samples
+    val swipeSamples: StateFlow<List<SwipeHandoffSample>> = container.perfMetrics.swipeSamples
 
     private var savedPagesBackup: List<LockScreenPage> = emptyList()
     private var loadedWallpaperKey: String? = null
@@ -334,9 +343,14 @@ class LockFlowViewModel(
                 }
             }
             val palette = if (bitmap != null) WallpaperResources.extractPalette(bitmap) else null
+            // Pre-render blurred passcode backdrop off main thread so swipe-up has ZERO decode/blur lag
+            val blurred = if (bitmap != null) {
+                container.compositeCache.preRenderBlurredBackdrop(key, bitmap)
+            } else null
 
             _uiState.value = _uiState.value.copy(
                 wallpaperBitmap = bitmap,
+                blurredBackdrop = blurred,
                 palette = palette,
                 depthState = _uiState.value.depthState.copy(
                     isSegmenting = bitmap != null && page.depth.enabled,
@@ -587,24 +601,84 @@ class LockFlowViewModel(
         }
     }
 
+    fun expandMusicPill() {
+        _uiState.value = _uiState.value.copy(
+            musicExpanded = true,
+            musicInteractionToken = System.currentTimeMillis()
+        )
+    }
+
+    fun collapseMusicPill() {
+        _uiState.value = _uiState.value.copy(musicExpanded = false)
+    }
+
+    fun touchMusicPill() {
+        if (_uiState.value.musicExpanded) {
+            _uiState.value = _uiState.value.copy(musicInteractionToken = System.currentTimeMillis())
+        }
+    }
+
     fun openFullMusicPlayer() {
         _uiState.value = _uiState.value.copy(showFullMusicPlayer = true)
     }
 
     fun closeFullMusicPlayer() {
-        _uiState.value = _uiState.value.copy(showFullMusicPlayer = false)
+        // Collapsing from full-screen player returns cleanly to the single hidden pill at the top
+        _uiState.value = _uiState.value.copy(
+            showFullMusicPlayer = false,
+            musicExpanded = false
+        )
+    }
+
+    fun openCosmeticPasscode() {
+        _uiState.value = _uiState.value.copy(
+            showCosmeticPasscode = true,
+            isHandingOffToKeyguard = false,
+            musicExpanded = false,
+            notificationsExpanded = false
+        )
+    }
+
+    fun setKeyguardHandoffActive(active: Boolean) {
+        _uiState.value = _uiState.value.copy(isHandingOffToKeyguard = active)
+    }
+
+    fun restoreFromCancelledUnlock() {
+        _uiState.value = _uiState.value.copy(
+            showCosmeticPasscode = false,
+            isHandingOffToKeyguard = false
+        )
     }
 
     fun setTorchState(on: Boolean) {
         _uiState.value = _uiState.value.copy(torchOn = on)
     }
 
-    fun togglePlayPause() = container.mediaSessionController.togglePlayPause()
-    fun skipNext() = container.mediaSessionController.skipNext()
-    fun skipPrevious() = container.mediaSessionController.skipPrevious()
-    fun seekTo(fraction: Float) = container.mediaSessionController.seekTo(fraction)
+    fun togglePlayPause() {
+        touchMusicPill()
+        container.mediaSessionController.togglePlayPause()
+    }
+
+    fun skipNext() {
+        touchMusicPill()
+        container.mediaSessionController.skipNext()
+    }
+
+    fun skipPrevious() {
+        touchMusicPill()
+        container.mediaSessionController.skipPrevious()
+    }
+
+    fun seekTo(fraction: Float) {
+        touchMusicPill()
+        container.mediaSessionController.seekTo(fraction)
+    }
+
     fun setVolume(fraction: Float) = container.mediaSessionController.setVolume(fraction)
-    fun openOutputSwitcher() = container.mediaSessionController.openMediaOutputSwitcher()
+    fun openOutputSwitcher() {
+        touchMusicPill()
+        container.mediaSessionController.openMediaOutputSwitcher()
+    }
 
     fun updateSettings(transform: (LockFlowSettings) -> LockFlowSettings) {
         viewModelScope.launch {

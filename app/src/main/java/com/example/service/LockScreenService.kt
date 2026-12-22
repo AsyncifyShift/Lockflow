@@ -92,6 +92,12 @@ class LockScreenService : Service() {
                         container.appScope.launch {
                             val settings = container.preferences.settingsFlow.first()
                             if (settings.enabled && !settings.safeMode) {
+                                val a11yEnabled = LockAccessibilityService.isEnabledInSettings(this@LockScreenService)
+                                val canOverlay = Settings.canDrawOverlays(this@LockScreenService)
+                                if (!a11yEnabled || !canOverlay) {
+                                    LockAccessibilityService.instance?.hideOverlay(immediate = true, detachForKeyguard = true)
+                                    return@launch
+                                }
                                 val a11y = LockAccessibilityService.instance
                                 if (a11y != null) {
                                     a11y.fadeOverKeyguardOnWake()
@@ -125,16 +131,18 @@ class LockScreenService : Service() {
     }
 
     private fun handleScreenOffCover(mode: LockMode) {
-        val a11y = LockAccessibilityService.instance
+        val a11yEnabled = LockAccessibilityService.isEnabledInSettings(this)
         val canOverlay = Settings.canDrawOverlays(this)
 
-        // Safety revocation check: if BOTH accessibility overlay and overlay permission were revoked,
-        // stop covering and alert the user immediately so they fall back cleanly to the system lock.
-        if (a11y == null && !canOverlay) {
+        // Strict reliability rule: if Accessibility OR overlay permission is off, behave as if
+        // LockFlow is completely off — show only the real system lock screen with no cosmetic overlay.
+        if (!a11yEnabled || !canOverlay) {
+            LockAccessibilityService.instance?.hideOverlay(immediate = true, detachForKeyguard = true)
             postPermissionRevokedNotification()
             return
         }
 
+        val a11y = LockAccessibilityService.instance
         if (a11y != null) {
             a11y.showOverlayOnScreenOff()
         } else {

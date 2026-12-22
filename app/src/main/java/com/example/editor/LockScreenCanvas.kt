@@ -91,13 +91,16 @@ import com.example.core.model.LockMode
 import com.example.core.model.ShortcutAction
 import com.example.core.security.AppLockSecurity
 import com.example.core.theme.LockFlowTokens
+import androidx.compose.runtime.CompositionLocalProvider
 import com.example.core.ui.FrostedGlassSurface
 import com.example.core.ui.FrostedPillButton
 import com.example.core.ui.FrostedShortcutCircle
+import com.example.core.ui.LocalParallaxTilt
+import com.example.core.ui.LocalReduceEffects
 import com.example.depth.DepthStack
 import com.example.depth.MaskBrushEditor
 import com.example.music.AlbumArtworkHeroCard
-import com.example.music.CompactMusicCard
+import com.example.music.ExpandableMusicSlot
 import com.example.music.FullScreenMusicPlayer
 import com.example.notifications.NotificationCountPill
 import com.example.notifications.NotificationStack
@@ -111,6 +114,8 @@ fun LockScreenCanvas(
     parallaxTilt: Offset,
     isRealLockActivity: Boolean,
     onUnlockSwipe: () -> Unit,
+    onUnlockSwipeStart: () -> Unit = {},
+    onCancelUnlock: () -> Unit = {},
     onOpenSettings: () -> Unit = {},
     onOpenOnboarding: () -> Unit = {},
     onDoubleTapSleep: () -> Unit = {},
@@ -123,6 +128,7 @@ fun LockScreenCanvas(
     var showCustomizeSheet by remember { mutableStateOf(false) }
     var customizeInitialTab by remember { mutableStateOf(0) }
     var unlockDragY by remember { mutableFloatStateOf(0f) }
+    var unlockSwipeTriggered by remember { mutableStateOf(false) }
     var pageSwipeAccum by remember { mutableFloatStateOf(0f) }
     var snappedCenterLine by remember { mutableStateOf(false) }
     var snappedThirdLine by remember { mutableStateOf<Float?>(null) }
@@ -185,13 +191,17 @@ fun LockScreenCanvas(
         return
     }
 
+    CompositionLocalProvider(
+        LocalParallaxTilt provides parallaxTilt,
+        LocalReduceEffects provides state.settings.reduceEffects
+    ) {
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(LockFlowTokens.Obsidian)
             .graphicsLayer {
-                translationY = if (!state.isEditMode) unlockDragY else 0f
-                alpha = if (!state.isEditMode) (1f - (-unlockDragY / 700f)).coerceIn(0.25f, 1f) else 1f
+                translationY = if (!state.isEditMode && !state.showCosmeticPasscode) unlockDragY else 0f
+                alpha = if (!state.isEditMode && !state.showCosmeticPasscode) (1f - (-unlockDragY / 700f)).coerceIn(0.25f, 1f) else 1f
             }
             .then(
                 if (state.isEditMode) {
@@ -225,6 +235,9 @@ fun LockScreenCanvas(
                     Modifier
                         .pointerInput(Unit) {
                             detectTapGestures(
+                                onTap = {
+                                    if (state.musicExpanded) viewModel.collapseMusicPill()
+                                },
                                 onLongPress = {
                                     view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                                     viewModel.enterEditMode()
@@ -234,18 +247,40 @@ fun LockScreenCanvas(
                                 }
                             )
                         }
-                        .pointerInput(Unit) {
+                        .pointerInput(isRealLockActivity, state.settings.lockMode) {
                             detectVerticalDragGestures(
                                 onDragEnd = {
-                                    if (unlockDragY < -190f) {
-                                        onUnlockSwipe()
+                                    if (unlockDragY < -160f) {
+                                        if (isRealLockActivity && state.settings.lockMode != LockMode.REPLACE) {
+                                            // Show cosmetic passcode immediately & finish parallel requestDismissKeyguard
+                                            viewModel.openCosmeticPasscode()
+                                            if (!unlockSwipeTriggered) {
+                                                unlockSwipeTriggered = true
+                                                onUnlockSwipeStart()
+                                            }
+                                            onUnlockSwipe()
+                                        } else {
+                                            onUnlockSwipe()
+                                        }
                                     }
                                     unlockDragY = 0f
+                                    unlockSwipeTriggered = false
                                 },
-                                onDragCancel = { unlockDragY = 0f },
+                                onDragCancel = {
+                                    unlockDragY = 0f
+                                    unlockSwipeTriggered = false
+                                },
                                 onVerticalDrag = { _, drag ->
                                     val next = unlockDragY + drag
-                                    if (next <= 0f) unlockDragY = next
+                                    if (next <= 0f) {
+                                        unlockDragY = next
+                                        // Start keyguard preparation IMMEDIATELY on swipe-up crossing threshold
+                                        if (!unlockSwipeTriggered && next < -64f && isRealLockActivity) {
+                                            unlockSwipeTriggered = true
+                                            viewModel.openCosmeticPasscode()
+                                            onUnlockSwipeStart()
+                                        }
+                                    }
                                 }
                             )
                         }
@@ -542,6 +577,24 @@ fun LockScreenCanvas(
                     )
                 }
 
+                // Hidden Music Pill at the TOP of the notification stack — morphs in place into mini-player
+                if (!state.isEditMode && (state.nowPlaying.isActive || page.preferAlbumArtMode)) {
+                    ExpandableMusicSlot(
+                        mediaState = state.nowPlaying,
+                        expanded = state.musicExpanded,
+                        blurStrength = state.settings.blurStrength,
+                        lastInteractionToken = state.musicInteractionToken,
+                        onExpand = { runWithOptionalReplaceGate { viewModel.expandMusicPill() } },
+                        onCollapse = { viewModel.collapseMusicPill() },
+                        onTogglePlayPause = { runWithOptionalReplaceGate { viewModel.togglePlayPause() } },
+                        onPrevious = { runWithOptionalReplaceGate { viewModel.skipPrevious() } },
+                        onNext = { runWithOptionalReplaceGate { viewModel.skipNext() } },
+                        onSeek = { frac -> runWithOptionalReplaceGate { viewModel.seekTo(frac) } },
+                        onOutputClick = { runWithOptionalReplaceGate { viewModel.openOutputSwitcher() } },
+                        onOpenFullPlayer = { runWithOptionalReplaceGate { viewModel.openFullMusicPlayer() } }
+                    )
+                }
+
                 // Stacked Notifications
                 if (!state.isEditMode && state.notifications.isNotEmpty()) {
                     NotificationStack(
@@ -559,20 +612,6 @@ fun LockScreenCanvas(
                         },
                         onDismissNotification = { viewModel.dismissNotification(it) },
                         onClearAll = { viewModel.clearAllNotifications() }
-                    )
-                }
-
-                // Music Card
-                if (!state.isEditMode && (state.nowPlaying.isActive || page.preferAlbumArtMode)) {
-                    CompactMusicCard(
-                        mediaState = state.nowPlaying,
-                        blurStrength = state.settings.blurStrength,
-                        onTogglePlayPause = { runWithOptionalReplaceGate { viewModel.togglePlayPause() } },
-                        onPrevious = { runWithOptionalReplaceGate { viewModel.skipPrevious() } },
-                        onNext = { runWithOptionalReplaceGate { viewModel.skipNext() } },
-                        onSeek = { frac -> runWithOptionalReplaceGate { viewModel.seekTo(frac) } },
-                        onOutputClick = { runWithOptionalReplaceGate { viewModel.openOutputSwitcher() } },
-                        onOpenFullPlayer = { runWithOptionalReplaceGate { viewModel.openFullMusicPlayer() } }
                     )
                 }
 
@@ -735,6 +774,32 @@ fun LockScreenCanvas(
             )
         }
 
+        // Cosmetic Passcode Overlay (no emergency call button; hands off immediately to real system keyguard)
+        AnimatedVisibility(
+            visible = state.showCosmeticPasscode && !state.isEditMode,
+            enter = fadeIn() + slideInVertically { it / 6 },
+            exit = fadeOut()
+        ) {
+            CosmeticPasscodeScreen(
+                blurredBackdrop = state.blurredBackdrop,
+                wallpaperFallback = state.wallpaperBitmap,
+                subtitle = "Device lock ready — tap to continue",
+                isHandingOff = state.isHandingOffToKeyguard,
+                suspendBlur = state.isHandingOffToKeyguard,
+                onKeyTap = {
+                    if (!state.isHandingOffToKeyguard) {
+                        viewModel.setKeyguardHandoffActive(true)
+                        onUnlockSwipeStart()
+                    }
+                },
+                onCosmeticComplete = { onUnlockSwipe() },
+                onCancel = {
+                    viewModel.restoreFromCancelledUnlock()
+                    onCancelUnlock()
+                }
+            )
+        }
+
         // Customization Bottom Sheet
         if (showCustomizeSheet) {
             CustomizeBottomSheet(
@@ -802,6 +867,7 @@ fun LockScreenCanvas(
                 }
             )
         }
+    }
     }
 }
 

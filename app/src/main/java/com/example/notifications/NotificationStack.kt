@@ -129,7 +129,17 @@ fun NotificationStack(
     ) {
         AnimatedContent(
             targetState = expanded,
-            transitionSpec = { (fadeIn() + expandVertically()).togetherWith(fadeOut() + shrinkVertically()) },
+            transitionSpec = {
+                (fadeIn() + expandVertically()).togetherWith(fadeOut() + shrinkVertically())
+                    .using(
+                        androidx.compose.animation.SizeTransform(clip = false) { _, _ ->
+                            androidx.compose.animation.core.spring(
+                                dampingRatio = 0.76f,
+                                stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow
+                            )
+                        }
+                    )
+            },
             label = "notif_expand"
         ) { isExpanded ->
             if (!isExpanded) {

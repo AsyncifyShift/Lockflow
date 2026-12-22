@@ -1,12 +1,29 @@
 package com.example.music
 
 import android.os.Build
+import android.view.HapticFeedbackConstants
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,6 +42,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CloseFullscreen
 import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Pause
@@ -40,7 +58,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
@@ -50,12 +70,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -64,6 +88,223 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.core.theme.LockFlowTokens
 import com.example.core.ui.FrostedGlassSurface
+import com.example.core.ui.LocalReduceEffects
+import kotlinx.coroutines.delay
+
+/**
+ * Top-of-stack collapsible music slot:
+ * - Collapsed (default): single frosted liquid pill showing small album art/icon, title,
+ *   and a tiny animated waveform + progress sliver.
+ * - Expanded: morphs smoothly in place via AnimatedContent + spring SizeTransform into
+ *   the full mini-player card. Auto-collapses after LockFlowTokens.MusicAutoCollapseMs
+ *   when idle.
+ */
+@Composable
+fun ExpandableMusicSlot(
+    mediaState: NowPlayingState,
+    expanded: Boolean,
+    blurStrength: Float,
+    lastInteractionToken: Long,
+    onExpand: () -> Unit,
+    onCollapse: () -> Unit,
+    onTogglePlayPause: () -> Unit,
+    onPrevious: () -> Unit,
+    onNext: () -> Unit,
+    onSeek: (Float) -> Unit,
+    onOutputClick: () -> Unit,
+    onOpenFullPlayer: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    // Auto-collapse back to the hidden pill after a quiet period
+    LaunchedEffect(expanded, lastInteractionToken) {
+        if (expanded) {
+            delay(LockFlowTokens.MusicAutoCollapseMs)
+            onCollapse()
+        }
+    }
+
+    val reduceEffects = LocalReduceEffects.current
+    AnimatedContent(
+        targetState = expanded,
+        transitionSpec = {
+            if (reduceEffects) {
+                fadeIn(tween(120)) togetherWith fadeOut(tween(100))
+            } else {
+                (fadeIn(tween(220)) + scaleIn(initialScale = 0.90f))
+                    .togetherWith(fadeOut(tween(160)) + scaleOut(targetScale = 0.92f))
+                    .using(
+                        SizeTransform(clip = false) { _, _ ->
+                            androidx.compose.animation.core.spring(
+                                dampingRatio = 0.76f,
+                                stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow
+                            )
+                        }
+                    )
+            }
+        },
+        modifier = modifier.fillMaxWidth(),
+        label = "music_pill_morph"
+    ) { isExpanded ->
+        if (!isExpanded) {
+            HiddenMusicPill(
+                mediaState = mediaState,
+                blurStrength = blurStrength,
+                onClick = onExpand
+            )
+        } else {
+            CompactMusicCard(
+                mediaState = mediaState,
+                blurStrength = blurStrength,
+                onCollapse = onCollapse,
+                onTogglePlayPause = onTogglePlayPause,
+                onPrevious = onPrevious,
+                onNext = onNext,
+                onSeek = onSeek,
+                onOutputClick = onOutputClick,
+                onOpenFullPlayer = onOpenFullPlayer
+            )
+        }
+    }
+}
+
+/**
+ * Single collapsed frosted pill occupying the top slot of the notification stack.
+ * Shows small album art, track title, and tiny waveform + progress sliver.
+ */
+@Composable
+fun HiddenMusicPill(
+    mediaState: NowPlayingState,
+    blurStrength: Float,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val reduceEffects = LocalReduceEffects.current
+    val view = LocalView.current
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scaleX by animateFloatAsState(
+        targetValue = if (pressed) 1.03f else 1f,
+        animationSpec = LockFlowTokens.SquashStretchSpring,
+        label = "music_pill_sx"
+    )
+    val scaleY by animateFloatAsState(
+        targetValue = if (pressed) 0.91f else 1f,
+        animationSpec = LockFlowTokens.SquashStretchSpring,
+        label = "music_pill_sy"
+    )
+
+    FrostedGlassSurface(
+        modifier = modifier
+            .fillMaxWidth()
+            .minimumInteractiveComponentSize()
+            .graphicsLayer {
+                this.scaleX = scaleX
+                this.scaleY = scaleY
+            }
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null
+            ) {
+                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                onClick()
+            }
+            .testTag("hidden_music_pill"),
+        shape = RoundedCornerShape(LockFlowTokens.RadiusPill),
+        fillColor = LockFlowTokens.GlassFillStrong,
+        tintOverlay = mediaState.dominantColor,
+        blurStrength = blurStrength,
+        contentPadding = PaddingValues(start = 8.dp, end = 14.dp, top = 7.dp, bottom = 7.dp)
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(30.dp)
+                        .clip(CircleShape)
+                ) {
+                    AlbumArtImage(mediaState.albumArt)
+                }
+                Text(
+                    text = mediaState.title.ifBlank { "Now Playing" },
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                TinyWaveformBars(
+                    isPlaying = mediaState.isPlaying && !reduceEffects,
+                    accentColor = mediaState.accentColor
+                )
+            }
+            // Progress sliver along the bottom inside edge
+            if (mediaState.durationMs > 0L) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 6.dp)
+                        .height(2.dp)
+                        .clip(RoundedCornerShape(99.dp))
+                        .background(Color.White.copy(alpha = 0.16f))
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(mediaState.progress.coerceIn(0f, 1f))
+                            .height(2.dp)
+                            .clip(RoundedCornerShape(99.dp))
+                            .background(mediaState.accentColor.copy(alpha = 0.9f))
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TinyWaveformBars(
+    isPlaying: Boolean,
+    accentColor: Color
+) {
+    val phase = if (isPlaying) {
+        val infinite = rememberInfiniteTransition(label = "waveform")
+        val p by infinite.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(760, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "waveform_p"
+        )
+        p
+    } else {
+        0.35f
+    }
+
+    Canvas(modifier = Modifier.width(18.dp).height(14.dp)) {
+        val barWidth = 2.6.dp.toPx()
+        val gap = (size.width - barWidth * 4) / 3f
+        val heights = listOf(
+            0.35f + 0.65f * phase,
+            0.95f - 0.55f * phase,
+            0.45f + 0.50f * (1f - phase),
+            0.30f + 0.62f * phase
+        )
+        heights.forEachIndexed { i, hFrac ->
+            val h = (size.height * hFrac.coerceIn(0.22f, 1f))
+            drawRoundRect(
+                color = accentColor,
+                topLeft = Offset(i * (barWidth + gap), (size.height - h) / 2f),
+                size = Size(barWidth, h),
+                cornerRadius = CornerRadius(barWidth, barWidth)
+            )
+        }
+    }
+}
 
 /**
  * Large centered rounded album artwork card used in Album-Art Lock Screen mode
@@ -75,6 +316,7 @@ fun AlbumArtworkHeroCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val reduceEffects = LocalReduceEffects.current
     val scale by animateFloatAsState(
         targetValue = if (mediaState.isPlaying) 1.0f else 0.94f,
         animationSpec = LockFlowTokens.PanelSpring,
@@ -88,37 +330,27 @@ fun AlbumArtworkHeroCard(
                 scaleX = scale
                 scaleY = scale
             }
-            .shadow(24.dp, RoundedCornerShape(LockFlowTokens.RadiusArtwork))
+            .then(
+                if (!reduceEffects) {
+                    Modifier.shadow(24.dp, RoundedCornerShape(LockFlowTokens.RadiusArtwork))
+                } else Modifier
+            )
             .clip(RoundedCornerShape(LockFlowTokens.RadiusArtwork))
             .clickable { onClick() }
             .testTag("album_hero_card")
     ) {
-        val art = mediaState.albumArt
-        if (art != null && !art.isRecycled) {
-            Image(
-                bitmap = art.asImageBitmap(),
-                contentDescription = "Album artwork",
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize()
-            )
-        } else {
-            Image(
-                painter = painterResource(id = R.drawable.img_album_sample),
-                contentDescription = "Album artwork",
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize()
-            )
-        }
+        AlbumArtImage(mediaState.albumArt)
     }
 }
 
 /**
- * Frosted glass rounded music player card anchored above the shortcuts.
+ * Frosted glass rounded mini-player card expanded in place from HiddenMusicPill.
  */
 @Composable
 fun CompactMusicCard(
     mediaState: NowPlayingState,
     blurStrength: Float,
+    onCollapse: (() -> Unit)? = null,
     onTogglePlayPause: () -> Unit,
     onPrevious: () -> Unit,
     onNext: () -> Unit,
@@ -144,49 +376,40 @@ fun CompactMusicCard(
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { onOpenFullPlayer() },
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Box(
+                Row(
                     modifier = Modifier
-                        .size(48.dp)
-                        .clip(RoundedCornerShape(12.dp))
+                        .weight(1f)
+                        .clickable { onOpenFullPlayer() }
+                        .testTag("music_open_fullscreen"),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    val art = mediaState.albumArt
-                    if (art != null && !art.isRecycled) {
-                        Image(
-                            bitmap = art.asImageBitmap(),
-                            contentDescription = "Album art",
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
+                    Box(
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                    ) {
+                        AlbumArtImage(mediaState.albumArt)
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = mediaState.title.ifBlank { "Not Playing" },
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
-                    } else {
-                        Image(
-                            painter = painterResource(id = R.drawable.img_album_sample),
-                            contentDescription = "Album art",
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
+                        Text(
+                            text = mediaState.artist.ifBlank { "No active session" },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = Color.White.copy(alpha = 0.72f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
-                }
-                Spacer(modifier = Modifier.width(12.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = mediaState.title.ifBlank { "Not Playing" },
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                        color = Color.White,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = mediaState.artist.ifBlank { "No active session" },
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = Color.White.copy(alpha = 0.72f),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
                 }
                 IconButton(
                     onClick = onOutputClick,
@@ -199,9 +422,21 @@ fun CompactMusicCard(
                         modifier = Modifier.size(22.dp)
                     )
                 }
+                if (onCollapse != null) {
+                    IconButton(
+                        onClick = onCollapse,
+                        modifier = Modifier.testTag("music_collapse_pill")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CloseFullscreen,
+                            contentDescription = "Collapse music pill",
+                            tint = Color.White.copy(alpha = 0.72f),
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
             }
 
-            // Progress bar with elapsed / remaining time
             if (mediaState.durationMs > 0L) {
                 Column {
                     Slider(
@@ -232,7 +467,6 @@ fun CompactMusicCard(
                 }
             }
 
-            // Transport controls
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceEvenly,
@@ -275,7 +509,7 @@ fun CompactMusicCard(
 
 /**
  * Immersive full-screen music player overlay: huge artwork, blurred background,
- * scrubber, transport controls, volume slider, optional shuffle/repeat, swipe down to close.
+ * scrubber, transport controls, volume slider, swipe down to collapse back to the hidden pill.
  */
 @Composable
 fun FullScreenMusicPlayer(
@@ -288,6 +522,7 @@ fun FullScreenMusicPlayer(
     onOutputClick: () -> Unit,
     onClose: () -> Unit
 ) {
+    val reduceEffects = LocalReduceEffects.current
     var dragY by remember { mutableFloatStateOf(0f) }
 
     Box(
@@ -310,27 +545,13 @@ fun FullScreenMusicPlayer(
             }
             .graphicsLayer { translationY = dragY * 0.45f }
     ) {
-        // Blurred album background
-        val bgModifier = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        val bgModifier = if (!reduceEffects && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             Modifier.fillMaxSize().blur(42.dp)
         } else {
             Modifier.fillMaxSize()
         }
-        val art = mediaState.albumArt
-        if (art != null && !art.isRecycled) {
-            Image(
-                bitmap = art.asImageBitmap(),
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = bgModifier
-            )
-        } else {
-            Image(
-                painter = painterResource(id = R.drawable.img_album_sample),
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = bgModifier
-            )
+        Box(modifier = bgModifier) {
+            AlbumArtImage(mediaState.albumArt)
         }
         Box(
             modifier = Modifier
@@ -338,8 +559,8 @@ fun FullScreenMusicPlayer(
                 .background(
                     Brush.verticalGradient(
                         listOf(
-                            mediaState.dominantColor.copy(alpha = 0.52f),
-                            Color(0xCC060911)
+                            mediaState.dominantColor.copy(alpha = 0.56f),
+                            Color(0xD4060911)
                         )
                     )
                 )
@@ -354,7 +575,6 @@ fun FullScreenMusicPlayer(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceBetween
         ) {
-            // Grabber & Close button
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -363,7 +583,7 @@ fun FullScreenMusicPlayer(
                 IconButton(onClick = onClose, modifier = Modifier.testTag("full_player_close")) {
                     Icon(
                         imageVector = Icons.Rounded.KeyboardArrowDown,
-                        contentDescription = "Close player",
+                        contentDescription = "Collapse to music pill",
                         tint = Color.White,
                         modifier = Modifier.size(30.dp)
                     )
@@ -382,32 +602,18 @@ fun FullScreenMusicPlayer(
                 }
             }
 
-            // Huge Artwork
             Box(
                 modifier = Modifier
                     .fillMaxWidth(0.9f)
                     .aspectRatio(1f)
-                    .shadow(30.dp, RoundedCornerShape(32.dp))
+                    .then(
+                        if (!reduceEffects) Modifier.shadow(30.dp, RoundedCornerShape(32.dp)) else Modifier
+                    )
                     .clip(RoundedCornerShape(32.dp))
             ) {
-                if (art != null && !art.isRecycled) {
-                    Image(
-                        bitmap = art.asImageBitmap(),
-                        contentDescription = "Album artwork",
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                } else {
-                    Image(
-                        painter = painterResource(id = R.drawable.img_album_sample),
-                        contentDescription = "Album artwork",
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                }
+                AlbumArtImage(mediaState.albumArt)
             }
 
-            // Title, scrubber, controls, volume
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
@@ -504,6 +710,25 @@ fun FullScreenMusicPlayer(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun AlbumArtImage(art: android.graphics.Bitmap?) {
+    if (art != null && !art.isRecycled) {
+        Image(
+            bitmap = art.asImageBitmap(),
+            contentDescription = "Album artwork",
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize()
+        )
+    } else {
+        Image(
+            painter = painterResource(id = R.drawable.img_album_sample),
+            contentDescription = "Album artwork",
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize()
+        )
     }
 }
 

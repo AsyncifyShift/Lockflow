@@ -59,15 +59,19 @@ Run local unit & Robolectric tests (JDK 21 required for Robolectric SDK 36):
 ```
 
 ### Real-Device Checklist
-- [ ] Turn the screen off and on **20 times** in a row; verify zero white/black flash and no brief system keyguard flash.
-- [ ] Open Settings → enable **Performance debug metrics** (or tap Settings title 5×) and confirm **SCREEN_ON → first frame** stays under **100 ms** with composite cache warm.
+- [ ] Swipe up **20 times** in a row and confirm no visible stutter before the real system passcode screen appears.
+- [ ] Check Settings → **Performance debug metrics** (or Logcat tag `LockFlowPerf`) for `SWIPE -> keyguard` timing and confirm dropped frames stay at `0–1` (`<16ms` jank target).
+- [ ] Confirm nothing in LockFlow ever reads, logs, or stores what is typed on the real system passcode screen.
+- [ ] Test the **hidden music pill** cycle: collapsed pill at top of stack → tap to expand in place → tap artwork/title for full-screen player → swipe down to return to the collapsed pill (and verify auto-collapse after 12s).
+- [ ] Test the **clock customization bottom sheet**: independent Width & Height sliders, **Lock aspect** toggle, Opacity slider, HSV color wheel + hex input, 2/3-stop angled gradient, Auto (Palette) contrast mode, presets, and recent colors with instant live preview.
+- [ ] Test turning **Accessibility OFF** in system settings and confirm the cosmetic overlay is fully disabled immediately (only the real system lock screen appears).
+- [ ] Test with **Reduce effects** enabled and on a low-end device profile to confirm zero blur lag.
 - [ ] Switch between **Fast Cover**, **Replace Mode**, and **Advanced Mode**; verify Replace Mode displays the warning and detects `KeyguardManager.isDeviceSecure`.
 - [ ] In Replace Mode with app-level PIN set, verify wrong PINs trigger increasing delays (5s → 15s → 30s → 60s → 300s) and `BiometricPrompt` works when enabled.
-- [ ] Test **Emergency** shortcut opens the dialer cleanly on the lock screen.
+- [ ] Test **Emergency** shortcut opens the dialer cleanly on the main lock screen (and is omitted from the cosmetic passcode screen, where the system keyguard retains its own emergency option).
 - [ ] Reboot the device and confirm LockFlow restarts automatically and reloads the cached cutout PNG.
 - [ ] Turn on **Battery Saver** and verify LockFlow continues showing reliably (or falls back cleanly without blocking unlock).
 - [ ] Test **Safe Mode** via Settings toggle **and** by holding **Volume Up + Volume Down** for ~1.8 seconds on the lock screen.
-- [ ] Revoke Accessibility & Overlay permissions and confirm the safety fallback notification appears and the system lock takes over cleanly.
 
 ## License
 

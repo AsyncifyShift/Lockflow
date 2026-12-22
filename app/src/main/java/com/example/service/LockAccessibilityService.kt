@@ -46,9 +46,12 @@ import kotlinx.coroutines.launch
 /**
  * Persistent zero-launch TYPE_ACCESSIBILITY_OVERLAY service.
  *
- * The ComposeView is created and attached to WindowManager ONCE while hidden (alpha = 0, GONE).
- * On SCREEN_OFF (while the screen is still dark), LockScreenService switches it VISIBLE so it is
- * already laid out and composited before the user wakes the phone — completely avoiding activity launch cost.
+ * Reliability & zero-lag guarantees:
+ * - Strictly disabled if Accessibility OR overlay permission is revoked (falls back cleanly
+ *   to the real system lock screen with no cosmetic overlay).
+ * - Before launching the real keyguard dismissal transition, sets alpha=0, View.GONE, AND
+ *   detaches the overlay view synchronously via WindowManager.removeViewImmediate so it cannot
+ *   force an extra composition pass / stutter during the system PIN screen animation.
  */
 class LockAccessibilityService : AccessibilityService() {
 
@@ -65,7 +68,7 @@ class LockAccessibilityService : AccessibilityService() {
             LockFlowApplication.from(this).appScope.launch {
                 LockFlowApplication.from(this@LockAccessibilityService).preferences.activateSafeMode()
             }
-            hideOverlay(immediate = true)
+            hideOverlay(immediate = true, detachForKeyguard = true)
         }
     }
 
@@ -86,14 +89,16 @@ class LockAccessibilityService : AccessibilityService() {
             LockFlowViewModel.Factory(app, container)
         )[LockFlowViewModel::class.java]
 
-        attachPersistentOverlayIfNeeded()
-        Log.i(TAG, "LockAccessibilityService connected with persistent overlay ready.")
+        if (hasRequiredPermissions()) {
+            attachPersistentOverlayIfNeeded()
+        }
+        Log.i(TAG, "LockAccessibilityService connected (overlayReady=${overlayView != null}).")
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) = Unit
 
     override fun onInterrupt() {
-        hideOverlay(immediate = true)
+        hideOverlay(immediate = true, detachForKeyguard = true)
     }
 
     override fun onKeyEvent(event: KeyEvent?): Boolean {
@@ -125,8 +130,13 @@ class LockAccessibilityService : AccessibilityService() {
         _isOverlayVisible.value = false
     }
 
+    private fun hasRequiredPermissions(): Boolean {
+        return isEnabledInSettings(this) && Settings.canDrawOverlays(this)
+    }
+
     private fun attachPersistentOverlayIfNeeded() {
         if (overlayView != null || windowManager == null) return
+        if (!hasRequiredPermissions()) return
         val owner = overlayLifecycle ?: return
 
         val params = WindowManager.LayoutParams(
@@ -178,10 +188,12 @@ class LockAccessibilityService : AccessibilityService() {
                 viewModel = viewModel,
                 parallaxTilt = tilt,
                 isRealLockActivity = true,
+                onUnlockSwipeStart = { handleOverlayUnlock(state.settings.lockMode) },
                 onUnlockSwipe = { handleOverlayUnlock(state.settings.lockMode) },
+                onCancelUnlock = { viewModel.restoreFromCancelledUnlock() },
                 onDoubleTapSleep = { hideOverlay(immediate = false) },
                 onEmergencyClick = {
-                    hideOverlay(immediate = true)
+                    hideOverlay(immediate = true, detachForKeyguard = true)
                     ShortcutExecutor.openEmergencyDialer(null, this@LockAccessibilityService)
                 }
             )
@@ -189,31 +201,49 @@ class LockAccessibilityService : AccessibilityService() {
     }
 
     private fun handleOverlayUnlock(mode: LockMode) {
+        val container = LockFlowApplication.from(this)
         if (mode == LockMode.REPLACE) {
-            // In Replace Mode there is no secure keyguard underneath; hide smoothly immediately.
-            hideOverlay(immediate = false)
-        } else {
-            // In Fast Cover / Advanced Mode, hide overlay cleanly so user hits system keyguard / unlock.
-            hideOverlay(immediate = true)
-            val intent = Intent(this, LockScreenActivity::class.java).apply {
-                addFlags(
-                    Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                        Intent.FLAG_ACTIVITY_NO_ANIMATION
-                )
-                putExtra(LockScreenActivity.EXTRA_DISMISS_ONLY, true)
-            }
-            runCatching { startActivity(intent) }
+            // No secure keyguard underneath; hide cleanly.
+            viewModel.restoreFromCancelledUnlock()
+            hideOverlay(immediate = false, detachForKeyguard = false)
+            return
         }
+
+        // Fast Cover / Advanced Mode:
+        // 1) Immediately mark swipe trace & suspend blur modifiers
+        container.perfMetrics.markSwipeStart()
+        viewModel.setKeyguardHandoffActive(true)
+        // 2) Set alpha=0, View.GONE AND detach overlay synchronously via WindowManager
+        //    so no extra composition pass slows the real keyguard transition!
+        hideOverlay(immediate = true, detachForKeyguard = true)
+        // 3) Launch trampoline activity solely to invoke requestDismissKeyguard()
+        val intent = Intent(this, LockScreenActivity::class.java).apply {
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_NO_ANIMATION
+            )
+            putExtra(LockScreenActivity.EXTRA_DISMISS_ONLY, true)
+        }
+        runCatching { startActivity(intent) }
+        container.perfMetrics.markKeyguardHandoffComplete("accessibility_detach")
     }
 
     fun showOverlayOnScreenOff() {
+        // Strict reliability rule: if either Accessibility or Overlay permission is off, stay fully off.
+        if (!hasRequiredPermissions()) {
+            detachOverlay()
+            _isOverlayVisible.value = false
+            return
+        }
+
         val view = overlayView ?: run {
             attachPersistentOverlayIfNeeded()
             overlayView
         } ?: return
 
         val container = LockFlowApplication.from(this)
+        viewModel.restoreFromCancelledUnlock()
         viewModel.refreshMedia()
         viewModel.refreshWidgets()
         viewModel.preRenderCurrentComposite()
@@ -229,7 +259,15 @@ class LockAccessibilityService : AccessibilityService() {
     }
 
     fun fadeOverKeyguardOnWake() {
-        val view = overlayView ?: return
+        if (!hasRequiredPermissions()) {
+            detachOverlay()
+            _isOverlayVisible.value = false
+            return
+        }
+        val view = overlayView ?: run {
+            attachPersistentOverlayIfNeeded()
+            overlayView
+        } ?: return
         val container = LockFlowApplication.from(this)
         Handler(Looper.getMainLooper()).post {
             if (view.visibility != View.VISIBLE) {
@@ -245,24 +283,37 @@ class LockAccessibilityService : AccessibilityService() {
         }
     }
 
-    fun hideOverlay(immediate: Boolean = true) {
-        val view = overlayView ?: return
-        Handler(Looper.getMainLooper()).post {
-            if (immediate) {
+    fun hideOverlay(immediate: Boolean = true, detachForKeyguard: Boolean = false) {
+        val runHide = {
+            overlayView?.let { view ->
                 view.animate().cancel()
-                view.alpha = 0f
-                view.visibility = View.GONE
-                _isOverlayVisible.value = false
-            } else {
-                view.animate()
-                    .alpha(0f)
-                    .setDuration(140L)
-                    .withEndAction {
-                        view.visibility = View.GONE
-                        _isOverlayVisible.value = false
+                if (immediate) {
+                    view.alpha = 0f
+                    view.visibility = View.GONE
+                    _isOverlayVisible.value = false
+                    if (detachForKeyguard) {
+                        detachOverlay()
                     }
-                    .start()
+                } else {
+                    view.animate()
+                        .alpha(0f)
+                        .setDuration(140L)
+                        .withEndAction {
+                            view.visibility = View.GONE
+                            _isOverlayVisible.value = false
+                            if (detachForKeyguard) {
+                                detachOverlay()
+                            }
+                        }
+                        .start()
+                }
             }
+            Unit
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            runHide()
+        } else {
+            Handler(Looper.getMainLooper()).post(runHide)
         }
     }
 
@@ -274,7 +325,11 @@ class LockAccessibilityService : AccessibilityService() {
 
     private fun detachOverlay() {
         overlayView?.let { v ->
-            runCatching { windowManager?.removeViewImmediate(v) }
+            runCatching {
+                v.alpha = 0f
+                v.visibility = View.GONE
+                windowManager?.removeViewImmediate(v)
+            }
         }
         overlayView = null
     }

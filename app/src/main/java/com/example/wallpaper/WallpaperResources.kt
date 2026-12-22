@@ -159,12 +159,51 @@ object WallpaperResources {
             else -> 0.14f
         }
 
+        val contrastChecked = pickReadableClockColor(
+            candidate = Color(lightAccentInt),
+            backgroundLuminance = avgLum
+        )
+
         WallpaperPaletteResult(
             accentColor = Color(accentInt),
-            lightAccentColor = Color(lightAccentInt),
+            lightAccentColor = contrastChecked,
             darkMutedColor = Color(darkMutedInt),
             suggestedScrimAlpha = scrimAlpha,
             isTopBright = avgLum > 0.6f
         )
+    }
+
+    /**
+     * Ensures the Palette-selected clock color stays legible against the wallpaper luminance
+     * behind the clock (minimum ~3.2:1 contrast ratio for large display numerals).
+     */
+    fun pickReadableClockColor(candidate: Color, backgroundLuminance: Float): Color {
+        val bgLum = backgroundLuminance.coerceIn(0f, 1f)
+        if (contrastRatio(relativeLuminance(candidate), bgLum) >= 3.2f) return candidate
+
+        // Lighten or darken smoothly depending on backdrop brightness
+        val target = if (bgLum > 0.56f) Color(0xFF0E1424) else Color(0xF5F7FAFF)
+        var t = 0.25f
+        while (t <= 1f) {
+            val blended = Color(
+                red = candidate.red + (target.red - candidate.red) * t,
+                green = candidate.green + (target.green - candidate.green) * t,
+                blue = candidate.blue + (target.blue - candidate.blue) * t,
+                alpha = 0.96f
+            )
+            if (contrastRatio(relativeLuminance(blended), bgLum) >= 3.2f) return blended
+            t += 0.15f
+        }
+        return target
+    }
+
+    fun relativeLuminance(color: Color): Float {
+        return (0.2126f * color.red + 0.7152f * color.green + 0.0722f * color.blue).coerceIn(0f, 1f)
+    }
+
+    fun contrastRatio(l1: Float, l2: Float): Float {
+        val bright = maxOf(l1, l2)
+        val dark = minOf(l1, l2)
+        return (bright + 0.05f) / (dark + 0.05f)
     }
 }

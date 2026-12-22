@@ -9,6 +9,7 @@ import android.os.Handler
 import android.os.Looper
 import android.view.Choreographer
 import android.view.KeyEvent
+import android.view.View
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -27,19 +28,35 @@ import com.example.editor.LockScreenCanvas
  * setShowWhenLocked(true) and setTurnScreenOn(true) when the persistent
  * Accessibility overlay is unavailable.
  *
- * Also handles requestDismissKeyguard cleanly when triggered by the overlay in FAST_COVER mode.
- * Safe-mode escape: hold Volume Up + Volume Down together for ~1.8 seconds.
+ * Parallel zero-lag unlock handoff:
+ *  - Calls KeyguardManager.requestDismissKeyguard() immediately as swipe-up STARTS
+ *    (not after animations finish) so Android prepares the real system PIN screen in parallel.
+ *  - Immediately suspends RenderEffect blur and hides the cosmetic decor view (alpha=0, GONE)
+ *    before transitioning so two expensive blurred windows never stack.
+ *  - Measures swipe-start -> keyguard-visible with Choreographer + Trace dropped-frame tracking.
+ *  - On onDismissError/onDismissCancelled, immediately restores clean visible state.
  */
 class LockScreenActivity : ComponentActivity() {
 
     private lateinit var viewModel: LockFlowViewModel
     private var volUpPressed = false
     private var volDownPressed = false
+    private var dismissRequested = false
+    private var monitoringSwipeFrames = false
     private val escapeHandler = Handler(Looper.getMainLooper())
     private val escapeRunnable = Runnable {
         if (volUpPressed && volDownPressed) {
             viewModel.setSafeMode(true)
             dismissAndFinish(LockMode.REPLACE)
+        }
+    }
+
+    private val swipeFrameCallback = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            if (!monitoringSwipeFrames) return
+            val container = LockFlowApplication.from(this@LockScreenActivity)
+            container.perfMetrics.recordSwipeFrame(frameTimeNanos)
+            Choreographer.getInstance().postFrameCallback(this)
         }
     }
 
@@ -52,7 +69,7 @@ class LockScreenActivity : ComponentActivity() {
 
         val container = LockFlowApplication.from(this)
 
-        // Helper trampoline launched by Accessibility overlay only to call requestDismissKeyguard
+        // Helper trampoline launched by Accessibility overlay after overlay has already been detached
         if (intent?.getBooleanExtra(EXTRA_DISMISS_ONLY, false) == true) {
             dismissAndFinish(LockMode.FAST_COVER)
             return
@@ -80,7 +97,9 @@ class LockScreenActivity : ComponentActivity() {
                     viewModel = viewModel,
                     parallaxTilt = tilt,
                     isRealLockActivity = true,
+                    onUnlockSwipeStart = { beginParallelKeyguardHandoff(state.settings.lockMode) },
                     onUnlockSwipe = { dismissAndFinish(state.settings.lockMode) },
+                    onCancelUnlock = { restoreAfterCancelledUnlock() },
                     onDoubleTapSleep = { finishWithoutTransition() },
                     onEmergencyClick = {
                         ShortcutExecutor.openEmergencyDialer(this, this)
@@ -106,6 +125,7 @@ class LockScreenActivity : ComponentActivity() {
 
     override fun onPause() {
         super.onPause()
+        stopSwipeFrameMonitor()
         if (::viewModel.isInitialized) {
             viewModel.stopParallax()
         }
@@ -113,6 +133,7 @@ class LockScreenActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        stopSwipeFrameMonitor()
         escapeHandler.removeCallbacks(escapeRunnable)
     }
 
@@ -151,30 +172,109 @@ class LockScreenActivity : ComponentActivity() {
         )
     }
 
+    private fun startSwipeFrameMonitor() {
+        val container = LockFlowApplication.from(this)
+        container.perfMetrics.markSwipeStart()
+        monitoringSwipeFrames = true
+        Choreographer.getInstance().postFrameCallback(swipeFrameCallback)
+    }
+
+    private fun stopSwipeFrameMonitor() {
+        monitoringSwipeFrames = false
+        Choreographer.getInstance().removeFrameCallback(swipeFrameCallback)
+    }
+
+    private fun beginParallelKeyguardHandoff(mode: LockMode) {
+        if (mode == LockMode.REPLACE) {
+            finishWithoutTransition()
+            return
+        }
+        if (dismissRequested) return
+        dismissRequested = true
+        startSwipeFrameMonitor()
+        if (::viewModel.isInitialized) {
+            // Immediately suspend any RenderEffect blur modifier before keyguard transition starts
+            viewModel.setKeyguardHandoffActive(true)
+        }
+        // Call requestDismissKeyguard IMMEDIATELY so Android prepares system PIN screen in parallel
+        requestSystemDismiss()
+    }
+
     private fun dismissAndFinish(mode: LockMode) {
         if (mode == LockMode.REPLACE) {
             finishWithoutTransition()
             return
         }
+        if (dismissRequested) return
+        dismissRequested = true
+        startSwipeFrameMonitor()
+        if (::viewModel.isInitialized) {
+            viewModel.setKeyguardHandoffActive(true)
+        }
+        requestSystemDismiss()
+    }
+
+    private fun requestSystemDismiss() {
+        val container = LockFlowApplication.from(this)
         val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
         if (km != null && km.isKeyguardLocked && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            // Hide cosmetic surface immediately so two heavy windows do not stack while real keyguard draws
+            val contentRoot = window.decorView.findViewById<View>(android.R.id.content)
+            contentRoot?.apply {
+                animate().cancel()
+                alpha = 0f
+                visibility = View.GONE
+            }
+
             km.requestDismissKeyguard(
                 this,
                 object : KeyguardManager.KeyguardDismissCallback() {
-                    override fun onDismissSucceeded() = finishWithoutTransition()
+                    override fun onDismissSucceeded() {
+                        stopSwipeFrameMonitor()
+                        container.perfMetrics.markKeyguardHandoffComplete("activity")
+                        finishWithoutTransition()
+                    }
+
+                    override fun onDismissError() {
+                        stopSwipeFrameMonitor()
+                        container.perfMetrics.cancelSwipeTrace()
+                        restoreAfterCancelledUnlock()
+                    }
+
                     override fun onDismissCancelled() {
+                        stopSwipeFrameMonitor()
+                        container.perfMetrics.cancelSwipeTrace()
                         if (intent?.getBooleanExtra(EXTRA_DISMISS_ONLY, false) == true) {
                             finishWithoutTransition()
+                        } else {
+                            restoreAfterCancelledUnlock()
                         }
                     }
                 }
             )
         } else {
+            stopSwipeFrameMonitor()
+            container.perfMetrics.markKeyguardHandoffComplete("unlocked")
             finishWithoutTransition()
         }
     }
 
+    private fun restoreAfterCancelledUnlock() {
+        dismissRequested = false
+        stopSwipeFrameMonitor()
+        val contentRoot = window.decorView.findViewById<View>(android.R.id.content)
+        contentRoot?.apply {
+            animate().cancel()
+            visibility = View.VISIBLE
+            alpha = 1f
+        }
+        if (::viewModel.isInitialized) {
+            viewModel.restoreFromCancelledUnlock()
+        }
+    }
+
     private fun finishWithoutTransition() {
+        dismissRequested = false
         finish()
         @Suppress("DEPRECATION")
         overridePendingTransition(0, 0)

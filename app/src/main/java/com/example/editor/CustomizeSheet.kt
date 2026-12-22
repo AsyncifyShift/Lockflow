@@ -1,12 +1,16 @@
 package com.example.editor
 
+import android.graphics.Color as AndroidColor
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -30,6 +34,8 @@ import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Brush
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -47,6 +53,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -54,17 +61,23 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.clock.ClockPreset
+import com.example.clock.ClockRenderer
 import com.example.core.LockFlowUiState
 import com.example.core.LockFlowViewModel
 import com.example.core.model.ClockBlendMode
 import com.example.core.model.ClockColorMode
+import com.example.core.model.ClockConfig
 import com.example.core.model.ClockEffect
 import com.example.core.model.ClockLayoutMode
 import com.example.core.model.ClockStyleId
@@ -74,8 +87,14 @@ import com.example.core.model.WidgetItemConfig
 import com.example.core.model.WidgetType
 import com.example.core.theme.LockFlowFonts
 import com.example.core.theme.LockFlowTokens
+import com.example.core.ui.FrostedGlassSurface
 import com.example.core.ui.FrostedPillButton
 import com.example.wallpaper.WallpaperResources
+import kotlin.math.PI
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.sin
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -106,7 +125,7 @@ fun CustomizeBottomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = 520.dp)
+                .heightIn(max = 580.dp)
                 .navigationBarsPadding()
         ) {
             TabRow(
@@ -132,7 +151,12 @@ fun CustomizeBottomSheet(
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
                 when (tab) {
-                    0 -> ClockSettingsTab(page.clock, viewModel)
+                    0 -> ClockSettingsTab(
+                        clock = page.clock,
+                        currentTimeMillis = state.currentTimeMillis,
+                        autoPaletteColor = state.palette?.lightAccentColor,
+                        viewModel = viewModel
+                    )
                     1 -> DepthSettingsTab(state, viewModel) {
                         onDismiss()
                         viewModel.openBrushEditor()
@@ -169,9 +193,35 @@ fun CustomizeBottomSheet(
 
 @Composable
 private fun ClockSettingsTab(
-    clock: com.example.core.model.ClockConfig,
+    clock: ClockConfig,
+    currentTimeMillis: Long,
+    autoPaletteColor: Color?,
     viewModel: LockFlowViewModel
 ) {
+    var activeGradientStop by remember { mutableIntStateOf(0) } // 0 = start, 1 = mid, 2 = end
+
+    // Live instant preview card right inside the bottom sheet
+    FrostedGlassSurface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(116.dp)
+            .testTag("clock_live_preview"),
+        shape = RoundedCornerShape(24.dp),
+        fillColor = Color(0x55080D18)
+    ) {
+        Box(modifier = Modifier.fillMaxWidth().height(116.dp), contentAlignment = Alignment.Center) {
+            ClockRenderer(
+                config = clock.copy(sizeSp = (clock.sizeSp * 0.56f).coerceIn(36f, 70f)),
+                currentTimeMillis = currentTimeMillis,
+                autoPaletteColor = autoPaletteColor,
+                weatherSummary = null,
+                isEditMode = false,
+                enableBreathing = false,
+                showDateAndWeather = false
+            )
+        }
+    }
+
     Text("Clock Style", style = MaterialTheme.typography.titleMedium)
     Row(
         modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -228,50 +278,165 @@ private fun ClockSettingsTab(
         }
     }
 
-    LabeledSlider("Size", clock.sizeSp, 56f..148f) { v ->
+    // Independent Height & Width sliders + Lock Aspect Ratio toggle
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text("Dimensions", style = MaterialTheme.typography.titleMedium)
+        FilterChip(
+            selected = clock.lockAspectRatio,
+            onClick = { viewModel.updateClockConfig { it.copy(lockAspectRatio = !it.lockAspectRatio) } },
+            leadingIcon = {
+                Icon(
+                    imageVector = if (clock.lockAspectRatio) Icons.Rounded.Link else Icons.Rounded.LinkOff,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp)
+                )
+            },
+            label = { Text("Lock aspect") },
+            modifier = Modifier.testTag("clock_lock_aspect_toggle")
+        )
+    }
+    LabeledSlider(
+        label = "Width scale",
+        value = clock.widthScale,
+        range = 0.55f..1.65f,
+        format = "%.2fx",
+        testTag = "clock_width_slider"
+    ) { v ->
+        viewModel.updateClockConfig {
+            if (it.lockAspectRatio) it.copy(widthScale = v, heightScale = v) else it.copy(widthScale = v)
+        }
+    }
+    LabeledSlider(
+        label = "Height scale",
+        value = clock.heightScale,
+        range = 0.55f..1.85f,
+        format = "%.2fx",
+        testTag = "clock_height_slider"
+    ) { v ->
+        viewModel.updateClockConfig {
+            if (it.lockAspectRatio) it.copy(heightScale = v, widthScale = v) else it.copy(heightScale = v)
+        }
+    }
+    LabeledSlider("Base size", clock.sizeSp, 56f..148f, "%.0f sp") { v ->
         viewModel.updateClockConfig { it.copy(sizeSp = v) }
     }
-    LabeledSlider("Weight", clock.weight.toFloat(), 200f..900f) { v ->
+    LabeledSlider("Weight", clock.weight.toFloat(), 200f..900f, "%.0f") { v ->
         viewModel.updateClockConfig { it.copy(weight = v.toInt()) }
     }
-    LabeledSlider("Letter spacing", clock.letterSpacing, -8f..8f) { v ->
+    LabeledSlider("Letter spacing", clock.letterSpacing, -8f..8f, "%.1f") { v ->
         viewModel.updateClockConfig { it.copy(letterSpacing = v) }
     }
-    LabeledSlider("Opacity", clock.opacity, 0.25f..1f) { v ->
+    LabeledSlider(
+        label = "Opacity",
+        value = clock.opacity,
+        range = 0.15f..1f,
+        format = { "${(it * 100).toInt()}%" },
+        testTag = "clock_opacity_slider"
+    ) { v ->
         viewModel.updateClockConfig { it.copy(opacity = v) }
     }
 
-    Text("Color Mode", style = MaterialTheme.typography.titleMedium)
+    // Color mode selector
+    Text("Color", style = MaterialTheme.typography.titleMedium)
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         ClockColorMode.entries.forEach { mode ->
             FilterChip(
                 selected = clock.colorMode == mode,
                 onClick = { viewModel.updateClockConfig { it.copy(colorMode = mode) } },
-                label = { Text(mode.displayName) }
+                label = {
+                    Text(if (mode == ClockColorMode.AUTO_WALLPAPER) "Auto (Palette)" else mode.displayName)
+                },
+                modifier = Modifier.testTag("clock_color_mode_${mode.name.lowercase()}")
             )
         }
     }
 
-    // Swatches
-    val swatches = listOf(0xFFFFFFFF, 0xFF8EC5FF, 0xFFFFD699, 0xFFB8F2D6, 0xFFFFB3C1, 0xFFD0C4FF)
-    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        swatches.forEach { argb ->
-            Box(
-                modifier = Modifier
-                    .size(36.dp)
-                    .clip(CircleShape)
-                    .background(Color(argb))
-                    .border(
-                        width = if (clock.solidColorArgb == argb) 2.5.dp else 1.dp,
-                        color = if (clock.solidColorArgb == argb) LockFlowTokens.ElectricIce else Color.White.copy(alpha = 0.2f),
-                        shape = CircleShape
-                    )
-                    .clickable {
-                        viewModel.updateClockConfig {
-                            it.copy(solidColorArgb = argb, gradientEndArgb = argb)
-                        }
-                    }
+    fun applyColorToActiveTarget(argb: Long) {
+        viewModel.updateClockConfig { current ->
+            val updatedRecents = (listOf(argb) + current.recentColors.filterNot { it == argb }).take(8)
+            when (current.colorMode) {
+                ClockColorMode.GRADIENT -> when (activeGradientStop) {
+                    1 -> current.copy(gradientMidArgb = argb, recentColors = updatedRecents)
+                    2 -> current.copy(gradientEndArgb = argb, recentColors = updatedRecents)
+                    else -> current.copy(gradientStartArgb = argb, recentColors = updatedRecents)
+                }
+                else -> current.copy(solidColorArgb = argb, recentColors = updatedRecents)
+            }
+        }
+    }
+
+    if (clock.colorMode == ClockColorMode.GRADIENT) {
+        ToggleRow("Three-stop gradient", clock.useThreeStopGradient) { v ->
+            viewModel.updateClockConfig { it.copy(useThreeStopGradient = v) }
+            if (!v && activeGradientStop == 1) activeGradientStop = 0
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            GradientStopChip("Start", Color(clock.gradientStartArgb), activeGradientStop == 0) { activeGradientStop = 0 }
+            if (clock.useThreeStopGradient) {
+                GradientStopChip("Middle", Color(clock.gradientMidArgb), activeGradientStop == 1) { activeGradientStop = 1 }
+            }
+            GradientStopChip("End", Color(clock.gradientEndArgb), activeGradientStop == 2) { activeGradientStop = 2 }
+        }
+        LabeledSlider("Gradient angle", clock.gradientAngleDeg, 0f..360f, "%.0f°") { v ->
+            viewModel.updateClockConfig { it.copy(gradientAngleDeg = v) }
+        }
+    } else if (clock.colorMode == ClockColorMode.AUTO_WALLPAPER) {
+        Text(
+            text = "Picked automatically from your wallpaper using Palette and contrast-checked for readability behind the clock.",
+            style = MaterialTheme.typography.bodySmall,
+            color = Color.White.copy(alpha = 0.72f)
+        )
+    }
+
+    // Full HSV Wheel + Brightness + Hex input (for Solid and Gradient stops)
+    if (clock.colorMode != ClockColorMode.AUTO_WALLPAPER) {
+        val currentArgb = when (clock.colorMode) {
+            ClockColorMode.GRADIENT -> when (activeGradientStop) {
+                1 -> clock.gradientMidArgb
+                2 -> clock.gradientEndArgb
+                else -> clock.gradientStartArgb
+            }
+            else -> clock.solidColorArgb
+        }
+        HsvColorPicker(
+            selectedArgb = currentArgb,
+            onColorSelected = { argb -> applyColorToActiveTarget(argb) }
+        )
+    }
+
+    // Preset swatches
+    Text("Presets", style = MaterialTheme.typography.labelMedium, color = Color.White.copy(alpha = 0.72f))
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier.horizontalScroll(rememberScrollState())
+    ) {
+        LockFlowTokens.ClockColorPresets.forEach { argb ->
+            ColorSwatchCircle(
+                argb = argb,
+                selected = clock.solidColorArgb == argb && clock.colorMode == ClockColorMode.SOLID,
+                onClick = { applyColorToActiveTarget(argb) }
             )
+        }
+    }
+
+    // Recent colors row
+    if (clock.recentColors.isNotEmpty()) {
+        Text("Recent Colors", style = MaterialTheme.typography.labelMedium, color = Color.White.copy(alpha = 0.72f))
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.horizontalScroll(rememberScrollState())
+        ) {
+            clock.recentColors.forEach { argb ->
+                ColorSwatchCircle(
+                    argb = argb,
+                    selected = clock.solidColorArgb == argb,
+                    onClick = { applyColorToActiveTarget(argb) }
+                )
+            }
         }
     }
 
@@ -307,6 +472,162 @@ private fun ClockSettingsTab(
 }
 
 @Composable
+private fun HsvColorPicker(
+    selectedArgb: Long,
+    onColorSelected: (Long) -> Unit
+) {
+    val initialHsv = remember(selectedArgb) {
+        val hsv = FloatArray(3)
+        AndroidColor.colorToHSV(selectedArgb.toInt(), hsv)
+        hsv
+    }
+    var hue by remember(selectedArgb) { mutableFloatStateOf(initialHsv[0]) }
+    var sat by remember(selectedArgb) { mutableFloatStateOf(initialHsv[1]) }
+    var value by remember(selectedArgb) { mutableFloatStateOf(initialHsv[2]) }
+    var hexInput by remember(selectedArgb) {
+        mutableStateOf("%06X".format(selectedArgb.toInt() and 0x00FFFFFF))
+    }
+
+    fun emitHsv(h: Float, s: Float, v: Float) {
+        val intColor = AndroidColor.HSVToColor(0xFF, floatArrayOf(h, s, v))
+        val argb = intColor.toLong() and 0xFFFFFFFFL
+        hexInput = "%06X".format(intColor and 0x00FFFFFF)
+        onColorSelected(argb)
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            // Hue / Saturation wheel
+            Canvas(
+                modifier = Modifier
+                    .size(136.dp)
+                    .clip(CircleShape)
+                    .pointerInput(Unit) {
+                        detectTapGestures { offset ->
+                            val cx = size.width / 2f
+                            val cy = size.height / 2f
+                            val dx = offset.x - cx
+                            val dy = offset.y - cy
+                            val radius = minOf(cx, cy)
+                            val dist = hypot(dx, dy).coerceAtMost(radius)
+                            val angle = ((atan2(dy, dx) * 180f / PI.toFloat()) + 360f) % 360f
+                            hue = angle
+                            sat = (dist / radius).coerceIn(0f, 1f)
+                            emitHsv(hue, sat, value)
+                        }
+                    }
+                    .pointerInput(Unit) {
+                        detectDragGestures { change, _ ->
+                            change.consume()
+                            val cx = size.width / 2f
+                            val cy = size.height / 2f
+                            val dx = change.position.x - cx
+                            val dy = change.position.y - cy
+                            val radius = minOf(cx, cy)
+                            val dist = hypot(dx, dy).coerceAtMost(radius)
+                            val angle = ((atan2(dy, dx) * 180f / PI.toFloat()) + 360f) % 360f
+                            hue = angle
+                            sat = (dist / radius).coerceIn(0f, 1f)
+                            emitHsv(hue, sat, value)
+                        }
+                    }
+            ) {
+                val radius = size.minDimension / 2f
+                val hueColors = (0..12).map { step ->
+                    Color(AndroidColor.HSVToColor(floatArrayOf((step * 30f) % 360f, 1f, value.coerceAtLeast(0.25f))))
+                }
+                drawCircle(brush = Brush.sweepGradient(hueColors), radius = radius)
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(Color(AndroidColor.HSVToColor(floatArrayOf(0f, 0f, value))), Color.Transparent),
+                        center = center,
+                        radius = radius
+                    ),
+                    radius = radius
+                )
+                // Indicator thumb
+                val rad = hue * PI.toFloat() / 180f
+                val thumbX = center.x + cos(rad) * (sat * radius)
+                val thumbY = center.y + sin(rad) * (sat * radius)
+                drawCircle(Color.White, radius = 9.dp.toPx(), center = Offset(thumbX, thumbY), style = Stroke(width = 2.5.dp.toPx()))
+                drawCircle(Color.Black.copy(alpha = 0.5f), radius = 11.dp.toPx(), center = Offset(thumbX, thumbY), style = Stroke(width = 1.dp.toPx()))
+            }
+
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                LabeledSlider("Brightness", value, 0.1f..1f, { "${(it * 100).toInt()}%" }) { v ->
+                    value = v
+                    emitHsv(hue, sat, value)
+                }
+                OutlinedTextField(
+                    value = hexInput,
+                    onValueChange = { raw ->
+                        val clean = raw.uppercase().filter { it in "0123456789ABCDEF" }.take(6)
+                        hexInput = clean
+                        if (clean.length == 6) {
+                            runCatching {
+                                val parsed = (0xFF000000L or clean.toLong(16))
+                                onColorSelected(parsed)
+                            }
+                        }
+                    },
+                    label = { Text("Hex") },
+                    prefix = { Text("#") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("clock_hex_input")
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ColorSwatchCircle(
+    argb: Long,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .size(34.dp)
+            .clip(CircleShape)
+            .background(Color(argb))
+            .border(
+                width = if (selected) 2.5.dp else 1.dp,
+                color = if (selected) LockFlowTokens.ElectricIce else Color.White.copy(alpha = 0.25f),
+                shape = CircleShape
+            )
+            .clickable(onClick = onClick)
+    )
+}
+
+@Composable
+private fun GradientStopChip(
+    label: String,
+    color: Color,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    FilterChip(
+        selected = selected,
+        onClick = onClick,
+        leadingIcon = {
+            Box(
+                modifier = Modifier
+                    .size(16.dp)
+                    .clip(CircleShape)
+                    .background(color)
+                    .border(1.dp, Color.White.copy(alpha = 0.45f), CircleShape)
+            )
+        },
+        label = { Text(label) }
+    )
+}
+
+@Composable
 private fun DepthSettingsTab(
     state: LockFlowUiState,
     viewModel: LockFlowViewModel,
@@ -334,7 +655,7 @@ private fun DepthSettingsTab(
         onCheckedChange = { v -> viewModel.updateDepthConfig { it.copy(parallaxEnabled = v) } }
     )
     if (depth.parallaxEnabled) {
-        LabeledSlider("Parallax intensity", depth.parallaxIntensity, 0f..1f) { v ->
+        LabeledSlider("Parallax intensity", depth.parallaxIntensity, 0f..1f, "%.2f") { v ->
             viewModel.updateDepthConfig { it.copy(parallaxIntensity = v) }
         }
     }
@@ -437,10 +758,10 @@ private fun WallpaperSettingsTab(
         }
     }
     if (wallpaper.filter == WallpaperFilter.BLUR) {
-        LabeledSlider("Blur strength", wallpaper.blurRadius, 2f..40f, onUpdateBlur)
+        LabeledSlider("Blur strength", wallpaper.blurRadius, 2f..40f, "%.0f", onValueChange = onUpdateBlur)
     }
     if (wallpaper.filter == WallpaperFilter.DIM) {
-        LabeledSlider("Dim intensity", wallpaper.dimAlpha, 0.08f..0.75f, onUpdateDim)
+        LabeledSlider("Dim intensity", wallpaper.dimAlpha, 0.08f..0.75f, { "${(it * 100).toInt()}%" }, onValueChange = onUpdateDim)
     }
 
     FrostedPillButton(
@@ -564,14 +885,31 @@ private fun LabeledSlider(
     label: String,
     value: Float,
     range: ClosedFloatingPointRange<Float>,
+    format: String,
+    testTag: String? = null,
+    onValueChange: (Float) -> Unit
+) = LabeledSlider(label, value, range, { format.format(it) }, testTag, onValueChange)
+
+@Composable
+private fun LabeledSlider(
+    label: String,
+    value: Float,
+    range: ClosedFloatingPointRange<Float>,
+    format: (Float) -> String,
+    testTag: String? = null,
     onValueChange: (Float) -> Unit
 ) {
     Column {
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(label, style = MaterialTheme.typography.bodyMedium, color = Color.White.copy(alpha = 0.85f))
-            Text("%.1f".format(value), style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.65f))
+            Text(format(value), style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.65f))
         }
-        Slider(value = value, onValueChange = onValueChange, valueRange = range)
+        Slider(
+            value = value,
+            onValueChange = onValueChange,
+            valueRange = range,
+            modifier = if (testTag != null) Modifier.testTag(testTag) else Modifier
+        )
     }
 }
 

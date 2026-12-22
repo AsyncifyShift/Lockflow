@@ -87,7 +87,10 @@ fun SettingsScreen(
 
     val offToReadyMs by viewModel.lastScreenOffToReadyMs.collectAsStateWithLifecycle()
     val onToFrameMs by viewModel.lastScreenOnToFrameMs.collectAsStateWithLifecycle()
+    val swipeHandoffMs by viewModel.lastSwipeHandoffMs.collectAsStateWithLifecycle()
+    val swipeDroppedFrames by viewModel.lastSwipeDroppedFrames.collectAsStateWithLifecycle()
     val latencySamples by viewModel.latencySamples.collectAsStateWithLifecycle()
+    val swipeSamples by viewModel.swipeSamples.collectAsStateWithLifecycle()
 
     var showReplaceConfirm by remember { mutableStateOf(false) }
     var showPinSetupDialog by remember { mutableStateOf(false) }
@@ -373,6 +376,17 @@ fun SettingsScreen(
                                     color = if (onToFrameMs <= 100L) LockFlowTokens.MintOk else LockFlowTokens.WarmAmber
                                 )
                             }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text("Swipe → keyguard", style = MaterialTheme.typography.bodySmall, color = Color.White.copy(alpha = 0.72f))
+                                Text(
+                                    "${swipeHandoffMs} ms ($swipeDroppedFrames dropped)",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = if (swipeDroppedFrames <= 1) LockFlowTokens.MintOk else LockFlowTokens.WarmAmber
+                                )
+                            }
                             if (latencySamples.isNotEmpty()) {
                                 Text(
                                     "Recent wakes: " + latencySamples.take(5).joinToString(" • ") {
@@ -382,10 +396,19 @@ fun SettingsScreen(
                                     color = Color.White.copy(alpha = 0.65f)
                                 )
                             }
+                            if (swipeSamples.isNotEmpty()) {
+                                Text(
+                                    "Recent swipes: " + swipeSamples.take(5).joinToString(" • ") {
+                                        "${it.handoffMs}ms/${it.droppedFrames}f"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color.White.copy(alpha = 0.65f)
+                                )
+                            }
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Icon(Icons.Rounded.Speed, contentDescription = null, tint = LockFlowTokens.ElectricIce, modifier = Modifier.size(16.dp))
                                 Text(
-                                    "Composite cache warm: ${state.preRenderedComposite != null}",
+                                    "Composite & blur cache warm: ${state.preRenderedComposite != null} / ${state.blurredBackdrop != null}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = Color.White.copy(alpha = 0.75f)
                                 )
