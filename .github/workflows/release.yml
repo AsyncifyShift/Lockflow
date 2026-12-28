@@ -33,7 +33,7 @@ jobs:
           cd app/build/outputs/apk/release
           sha256sum app-release.apk > app-release.apk.sha256
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: |
             app/build/outputs/apk/release/app-release.apk
